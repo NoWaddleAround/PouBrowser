@@ -6,3 +6,7 @@ Docs/*
 !Docs/Windows.md
 build-mac/
 build-device/
+bin/
+obj/
+.vs/
+windows/publish/
