@@ -19,7 +19,7 @@ sealed class Library(string folder)
     static string Bare(string text)
     {
         var t = text.Trim().ToLowerInvariant();
-        foreach (var prefix in new[] { "https://", "http://", "www." }) if (t.StartsWith(prefix)) t = t[prefix.Length..];
+        foreach (var prefix in new[] { "https://", "http://", "www." }) if (t.StartsWith(prefix, StringComparison.Ordinal)) t = t[prefix.Length..];
         return t;
     }
 
@@ -85,11 +85,27 @@ sealed class Library(string folder)
         catch (Exception e) when (e is IOException or JsonException) { return []; }
     }
 
+    public void RemoveBookmark(string url)
+    {
+        Bookmarks = Bookmarks.Where(p => p.Url != url).ToList();
+        Write("bookmarks.json", Bookmarks);
+    }
+
+    /// <summary>Saves run one after another off the UI thread: every page visit writes the history.</summary>
+    Task saving = Task.CompletedTask;
+
+    /// <summary>Waits for the last saves, when the window closes.</summary>
+    public void Flush() => saving.Wait(TimeSpan.FromSeconds(3));
+
     void Write(string name, List<Page> pages)
     {
-        Directory.CreateDirectory(folder);
+        var json = JsonSerializer.Serialize(pages.Select(p => p with { Title = p.Title.Length > 250 ? p.Title[..250] : p.Title }));
         var path = Path.Combine(folder, name);
-        File.WriteAllText(path + ".next", JsonSerializer.Serialize(pages.Select(p => p with { Title = p.Title.Length > 250 ? p.Title[..250] : p.Title })));
-        File.Move(path + ".next", path, overwrite: true);
+        saving = saving.ContinueWith(_ =>
+        {
+            Directory.CreateDirectory(folder);
+            File.WriteAllText(path + ".next", json);
+            File.Move(path + ".next", path, overwrite: true);
+        }, TaskScheduler.Default);
     }
 }

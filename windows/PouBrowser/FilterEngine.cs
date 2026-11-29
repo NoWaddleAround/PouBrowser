@@ -75,6 +75,9 @@ sealed class FilterEngine
         return !allowImportant && (blockImportant || (block && !allow));
     }
 
+    /// <summary>Compiles the rules that every request meets, so the first pages do not pay for it. Call off the UI thread.</summary>
+    public void Warm() => requests.Warm();
+
     /// <summary>Whether a list bans the page itself: <c>$document</c> rules, and <c>$popup</c> rules for a page another page sends the tab to.</summary>
     public bool BlocksPage(string url, string host, string? fromHost) =>
         Blocks(url, host, host, DOCUMENT) || (fromHost != null && Blocks(url, host, fromHost, POPUP));
@@ -132,7 +135,7 @@ sealed class FilterEngine
                     case 's': rules.Css.Add(body); break;
                     case 'x':
                         rules.Extended.Add(body.EndsWith('}') ? body
-                            : body.EndsWith(":remove()") ? body[..^":remove()".Length] + " { remove: true; }"
+                            : body.EndsWith(":remove()", StringComparison.Ordinal) ? body[..^":remove()".Length] + " { remove: true; }"
                             : body + " { display: none !important; }");
                         break;
                     case 'j': rules.Js.Add(body); break;
@@ -151,7 +154,7 @@ sealed class FilterEngine
         foreach (var it in Suffixes(host))
         {
             keys.Add(it);
-            if (suffix.Length > 0 && it.EndsWith("." + suffix)) keys.Add(it[..^suffix.Length] + "*");
+            if (suffix.Length > 0 && it.EndsWith("." + suffix, StringComparison.Ordinal)) keys.Add(it[..^suffix.Length] + "*");
         }
         keys.Add("");
         return keys;
@@ -201,10 +204,12 @@ sealed class FilterEngine
         {
             var options = RegexOptions.CultureInvariant | ((Flags & MATCH_CASE) != 0 ? RegexOptions.None : RegexOptions.IgnoreCase);
             var timeout = TimeSpan.FromMilliseconds(50);   // a list's regex must not hang the UI thread
-            if ((Flags & REGEX) != 0) return new Regex(Pattern[1..^1], options, timeout);
+            // The lists' own regexes are tested against every request (they have no host or keyword to index), so
+            // they are compiled to IL: several times faster per match, compiled ahead on a worker by Warm().
+            if ((Flags & REGEX) != 0) return new Regex(Pattern[1..^1], options | RegexOptions.Compiled, timeout);
             var regex = new StringBuilder();
             int start = 0, end = Pattern.Length;
-            if (Pattern.StartsWith("||")) { regex.Append(@"^[a-z][a-z0-9+.-]*://(?:[^/?#]*\.)?"); start = 2; }
+            if (Pattern.StartsWith("||", StringComparison.Ordinal)) { regex.Append(@"^[a-z][a-z0-9+.-]*://(?:[^/?#]*\.)?"); start = 2; }
             else if (Pattern.StartsWith('|')) { regex.Append('^'); start = 1; }
             var toEnd = end > start && Pattern[end - 1] == '|';
             if (toEnd) end--;
@@ -237,11 +242,102 @@ sealed class FilterEngine
                 {
                     if (byPage.TryGetValue(suffix, out var list)) foreach (var rule in list) yield return (rule, false);
                     // Rules written for "name.*": the page's public suffix stands in for the star.
-                    if (ending.Length > 0 && suffix.EndsWith("." + ending) && byPage.TryGetValue(suffix[..^ending.Length] + "*", out var any))
+                    if (ending.Length > 0 && suffix.EndsWith("." + ending, StringComparison.Ordinal) && byPage.TryGetValue(suffix[..^ending.Length] + "*", out var any))
                         foreach (var rule in any) yield return (rule, false);
                 }
             }
-            foreach (var rule in rest) yield return (rule, false);
+            if (gate is { } g)
+            {
+                if (g.Regex.IsMatch(lowerUrl)) foreach (var rule in g.Gated) yield return (rule, false);
+                foreach (var rule in g.Others) yield return (rule, false);
+            }
+            else foreach (var rule in rest) yield return (rule, false);
+        }
+
+        /// <summary>The lists' own regexes joined into one, which a request passes in a single run; only on a hit are they tried one by one.</summary>
+        sealed record Gate(Regex Regex, Rule[] Gated, Rule[] Others);
+        volatile Gate? gate;
+
+        public void Warm()
+        {
+            var gated = new List<Rule>();
+            var others = new List<Rule>();
+            var parts = new List<string>();
+            const RegexOptions options = RegexOptions.NonBacktracking | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+            // The joined lists need about 120 000 automaton nodes; .NET stops at 10 000 unless told otherwise.
+            AppContext.SetData("REGEX_NONBACKTRACKING_MAX_AUTOMATA_SIZE", 1_000_000);
+            foreach (var rule in rest)
+            {
+                rule.Matches("", false);
+                // The joined regex only has to let every match through: lookarounds and backreferences, which it
+                // cannot run, are widened away, and it ignores case even for case-sensitive rules.
+                if ((rule.Flags & REGEX) != 0)
+                {
+                    try
+                    {
+                        var wide = Widened(rule.Pattern[1..^1]);
+                        _ = new Regex(wide, options);
+                        parts.Add("(?:" + wide + ")");
+                        gated.Add(rule);
+                        continue;
+                    }
+                    catch (Exception e) when (e is ArgumentException or NotSupportedException) { }
+                }
+                others.Add(rule);
+            }
+            if (gated.Count < 2) return;
+            try { gate = new Gate(new Regex(string.Join("|", parts), options, TimeSpan.FromMilliseconds(50)), gated.ToArray(), others.ToArray()); }
+            catch (Exception e) when (e is ArgumentException or NotSupportedException) { }
+        }
+
+        /// <summary>A regex that matches at least what <paramref name="pattern"/> matches, without lookarounds or backreferences.</summary>
+        static string Widened(string pattern)
+        {
+            var o = new StringBuilder(pattern.Length);
+            for (var i = 0; i < pattern.Length; i++)
+            {
+                var c = pattern[i];
+                if (c == '\\' && i + 1 < pattern.Length)
+                {
+                    var next = pattern[++i];
+                    if (next is >= '1' and <= '9') o.Append(".*");   // backreference: any text
+                    else o.Append(c).Append(next);
+                    continue;
+                }
+                if (c == '[')
+                {
+                    var end = ClassEnd(pattern, i);
+                    o.Append(pattern, i, end - i + 1);
+                    i = end;
+                    continue;
+                }
+                var rest = pattern.AsSpan(i);
+                if (rest.StartsWith("(?=") || rest.StartsWith("(?!") || rest.StartsWith("(?<=") || rest.StartsWith("(?<!"))
+                {
+                    // A lookaround only narrows a match: leaving it out lets more through.
+                    var depth = 0;
+                    for (; i < pattern.Length; i++)
+                    {
+                        if (pattern[i] == '\\') { i++; continue; }
+                        if (pattern[i] == '[') { i = ClassEnd(pattern, i); continue; }
+                        if (pattern[i] == '(') depth++;
+                        else if (pattern[i] == ')' && --depth == 0) break;
+                    }
+                    continue;
+                }
+                o.Append(c);
+            }
+            return o.ToString();
+        }
+
+        static int ClassEnd(string pattern, int open)
+        {
+            for (var i = open + 1; i < pattern.Length; i++)
+            {
+                if (pattern[i] == '\\') i++;
+                else if (pattern[i] == ']' && i > open + 1) return i;
+            }
+            throw new ArgumentException("Unclosed character class");
         }
     }
 
@@ -261,8 +357,9 @@ sealed class FilterEngine
         public void Add(string line)
         {
             var text = line.Trim();
-            if (text.Length == 0 || text[0] == '!' || text[0] == '[' || text.StartsWith("# ") || text == "#") return;
-            if (!text.StartsWith('|') && !text.StartsWith("@@"))
+            if (text.Length == 0 || text[0] == '!' || text[0] == '[' || text.StartsWith("# ", StringComparison.Ordinal) || text == "#") return;
+            // Most lines are network rules: only one with a '#' can be a cosmetic rule, so skip the regex otherwise.
+            if (!text.StartsWith('|') && !text.StartsWith("@@", StringComparison.Ordinal) && text.Contains('#'))
             {
                 var match = cosmeticShape.Match(text);
                 if (match.Success && domainsShape.IsMatch(match.Groups[1].Value))
@@ -278,7 +375,7 @@ sealed class FilterEngine
         {
             var body = text;
             var flags = 0;
-            if (body.StartsWith("@@")) { flags = EXCEPTION; body = body[2..]; }
+            if (body.StartsWith("@@", StringComparison.Ordinal)) { flags = EXCEPTION; body = body[2..]; }
             var exception = flags != 0;
             int types = 0, negated = 0;
             List<string>? include = null, exclude = null;
@@ -315,7 +412,7 @@ sealed class FilterEngine
                             // "name.*" (any ending) is understood in "only on" lists. A domain the engine cannot
                             // read makes the rule unusable: left out of an "except on" list it would over-block,
                             // and an "only on" list emptied of all its domains would apply everywhere.
-                            var anyEnding = !negative && domain.EndsWith(".*") && !domain[..^1].Contains('*');
+                            var anyEnding = !negative && domain.EndsWith(".*", StringComparison.Ordinal) && !domain[..^1].Contains('*');
                             if ((domain.Contains('*') && !anyEnding) || domain.Contains('/'))
                             {
                                 if (negative) unsupported = true; else unreadable = true;
@@ -350,20 +447,20 @@ sealed class FilterEngine
         void AddCosmetic(string domains, string marker, string rawBody)
         {
             var body = rawBody.Trim();
-            var exception = marker.StartsWith("#@");
+            var exception = marker.StartsWith("#@", StringComparison.Ordinal);
             var kind = marker.Replace("@", "") switch { "##" => 'h', "#?#" or "#$?#" => 'x', "#$#" => 's', _ => 'j' };
             if (kind == 'h')
             {
-                if (body.StartsWith("+js(") && body.EndsWith(')')) kind = 'l';
+                if (body.StartsWith("+js(", StringComparison.Ordinal) && body.EndsWith(')')) kind = 'l';
                 else if (body.StartsWith('^')) return;   // rewrites the page's HTML before it is parsed: not possible here
-                else if (styleCall.Match(body) is { Success: true } style)
+                else if (body.Contains(":style(") && styleCall.Match(body) is { Success: true } style)
                 {
                     body = body[..style.Index] + " { " + style.Groups[1].Value + " }";
                     kind = 's';
                 }
             }
-            else if (kind == 'j' && body.StartsWith("//scriptlet(")) kind = 'l';
-            if ((kind == 'h' || kind == 's') && extendedPseudo.IsMatch(body)) kind = 'x';
+            else if (kind == 'j' && body.StartsWith("//scriptlet(", StringComparison.Ordinal)) kind = 'l';
+            if ((kind == 'h' || kind == 's') && body.Contains(":") && extendedPseudo.IsMatch(body)) kind = 'x';
             // Style rules come from the lists into every matching page: none may fetch anything or break out of its block.
             if (kind is 's' or 'x')
             {
@@ -453,7 +550,7 @@ sealed class FilterEngine
             }
             if ((rule.Flags & REGEX) != 0) { rest.Add(rule); return; }
             var pattern = rule.Pattern.ToLowerInvariant();
-            if (pattern.StartsWith("||"))
+            if (pattern.StartsWith("||", StringComparison.Ordinal))
             {
                 var end = 2;
                 while (end < pattern.Length && (char.IsLetterOrDigit(pattern[end]) || pattern[end] == '.' || pattern[end] == '-')) end++;
@@ -562,7 +659,7 @@ sealed class FilterEngine
     internal static Scriptlet? ParseScriptlet(string body)
     {
         var parts = new List<string>();
-        if (body.StartsWith("+js("))
+        if (body.StartsWith("+js(", StringComparison.Ordinal))
         {
             var inner = body[4..^1];
             var part = new StringBuilder();
@@ -578,7 +675,7 @@ sealed class FilterEngine
             }
             return parts.Count == 0 || parts[0].Length == 0 ? null : new Scriptlet("ubo-" + parts[0], parts.Skip(1).ToList());
         }
-        var text = body.StartsWith("//scriptlet(") ? body["//scriptlet(".Length..] : body;
+        var text = body.StartsWith("//scriptlet(", StringComparison.Ordinal) ? body["//scriptlet(".Length..] : body;
         if (text.EndsWith(')')) text = text[..^1];
         for (var i = 0; i < text.Length; i++)
         {
