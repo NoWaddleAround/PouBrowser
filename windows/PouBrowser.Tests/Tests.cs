@@ -232,3 +232,42 @@ public class BrowserPolicyTest
         Assert.Empty(Library.Suggest("  ", bookmarks, history));
     }
 }
+
+public class CrxTest
+{
+    [Fact]
+    public void StorePagesAndPackages()
+    {
+        Assert.Equal("lagbjgkmaafnlinaeonbhjchnjinjpeh", Crx.StoreId(new Uri("https://chromewebstore.google.com/detail/ghost-downloader-for-brow/lagbjgkmaafnlinaeonbhjchnjinjpeh?pli=1")));
+        Assert.Equal("lagbjgkmaafnlinaeonbhjchnjinjpeh", Crx.StoreId(new Uri("https://chromewebstore.google.com/detail/lagbjgkmaafnlinaeonbhjchnjinjpeh")));
+        Assert.Null(Crx.StoreId(new Uri("https://chromewebstore.google.com/")));
+        Assert.Null(Crx.StoreId(new Uri("https://evil.example/detail/x/lagbjgkmaafnlinaeonbhjchnjinjpeh")));
+        Assert.Contains("prodversion=158.0.4370.45&x=id%3Dlagbjgkmaafnlinaeonbhjchnjinjpeh%26uc", Crx.Download("lagbjgkmaafnlinaeonbhjchnjinjpeh", "158.0.4370.45"));
+
+        byte[] zip = [(byte)'P', (byte)'K', 3, 4, 9, 9];
+        byte[] crx3 = [.. "Cr24"u8, 3, 0, 0, 0, 2, 0, 0, 0, 7, 7, .. zip];
+        Assert.Equal(zip, Crx.Zip(crx3));
+        byte[] crx2 = [.. "Cr24"u8, 2, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 5, 6, .. zip];
+        Assert.Equal(zip, Crx.Zip(crx2));
+        Assert.Equal(zip, Crx.Zip(zip));
+        Assert.Throws<InvalidDataException>(() => Crx.Zip([.. "Cr24"u8, 3, 0, 0, 0, 255, 255, 0, 0]));
+    }
+}
+
+public class CrxKeyTest
+{
+    [Fact]
+    public void FindsThePublicKeyOfTheStoreId()
+    {
+        byte[] key = [1, 2, 3, 4, 5];
+        var id = Crx.IdOf(key);
+        Assert.Matches("^[a-p]{32}$", id);
+        // CrxFileHeader { sha256_with_rsa (2) { public_key (1), signature (2) } }, a foreign key first.
+        byte[] proof(byte[] k) => [0x0A, (byte)k.Length, .. k, 0x12, 1, 9];
+        byte[] other = [7, 7], mine = proof(key), first = proof(other);
+        byte[] header = [0x12, (byte)first.Length, .. first, 0x12, (byte)mine.Length, .. mine];
+        byte[] crx = [.. "Cr24"u8, 3, 0, 0, 0, (byte)header.Length, 0, 0, 0, .. header, (byte)'P', (byte)'K'];
+        Assert.Equal(key, Crx.PublicKey(crx, id));
+        Assert.Null(Crx.PublicKey(crx, new string('a', 32)));
+    }
+}

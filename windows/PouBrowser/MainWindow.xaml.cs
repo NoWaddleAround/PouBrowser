@@ -43,6 +43,11 @@ public sealed partial class MainWindow : Window
         public readonly List<string> GlobalScripts = [], PageScripts = [];
         public readonly HashSet<string> Frames = [];
         public Tab? Opener;
+        /// <summary>The WebView2 is set up: restored tabs wait until they are first shown.</summary>
+        public bool Started;
+        public long HiddenAt;
+        /// <summary>The picture-in-picture window the tab's WebView2 is in, if any.</summary>
+        public Window? Pip;
 
         public Uri? FreshTap() => Environment.TickCount64 - TappedAt < 3000 ? Tapped : null;
         public Uri? Address => Committed ?? Requested;
@@ -55,13 +60,12 @@ public sealed partial class MainWindow : Window
     readonly Library library = new(App.DataFolder);
     readonly Settings settings = Settings.Load();
     readonly HashSet<string> cookieNotices = [];
-    readonly Lazy<Task<CoreWebView2Environment>> environment =
-        new(() => CoreWebView2Environment.CreateWithOptionsAsync(null, Path.Combine(App.DataFolder, "WebView2"), new CoreWebView2EnvironmentOptions()).AsTask());
+    readonly Lazy<Task<CoreWebView2Environment>> environment;
     /// <summary>Seeds the fingerprint noise: new at every app start, so sites cannot link visits across runs either.</summary>
     readonly string key = Guid.NewGuid().ToString("N");
     readonly string browserScript = Resource("browser.js");
     readonly Lazy<string> privacyScript, consentScript;
-    readonly Microsoft.UI.Dispatching.DispatcherQueueTimer noticeTimer;
+    readonly Microsoft.UI.Dispatching.DispatcherQueueTimer noticeTimer, sleepTimer;
     Action? noticeAction;
     bool editing;
 
@@ -79,22 +83,40 @@ public sealed partial class MainWindow : Window
         SetTitleBar(DragArea);
         // Taskbar and Alt+Tab; the .exe itself carries the same icon (ApplicationIcon).
         AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "PouBrowser.ico"));
+        environment = new(() => CoreWebView2Environment.CreateWithOptionsAsync(null, Path.Combine(App.DataFolder, "WebView2"), new CoreWebView2EnvironmentOptions
+        {
+            // The app's own blocker covers Edge's tracking prevention with more lists; checking twice only costs time.
+            EnableTrackingPrevention = false,
+            AreBrowserExtensionsEnabled = true,
+            // Off: everything is drawn without the graphics card. Slower, but screen sharing (Discord) then sees videos
+            // that hardware decoding hides. Chromium picks GPU rasterization and video decoding on its own otherwise.
+            AdditionalBrowserArguments = settings.HardwareAcceleration ? "" : "--disable-gpu --disable-gpu-compositing",
+        }).AsTask());
         privacyScript = new(() => Wrapped("privacy.js"));
         consentScript = new(() => Wrapped("autoconsent.js"));
         Address.PlaceholderText = L("Suchen oder Adresse eingeben", "Search or enter address");
         noticeTimer = DispatcherQueue.CreateTimer();
         noticeTimer.Interval = TimeSpan.FromSeconds(6);
         noticeTimer.Tick += (_, _) => { noticeTimer.Stop(); Notice.IsOpen = false; };
+        // Tabs out of sight for five minutes sleep, as Edge's sleeping tabs: no CPU, less memory. They wake when shown.
+        sleepTimer = DispatcherQueue.CreateTimer();
+        sleepTimer.Interval = TimeSpan.FromMinutes(1);
+        sleepTimer.Tick += (_, _) => Sleep();
+        sleepTimer.Start();
         blocker.Changed += () => DispatcherQueue.TryEnqueue(UpdateChrome);
         _ = blocker.Refresh();
         AddShortcuts();
 
         var restore = settings.Tabs.Select(u => WebUrl(u)).OfType<Uri>().ToList();
-        if (start != null && WebUrl(start) is { } link) restore.Add(link);
+        if (start != null && WebUrl(start) is { } link && !restore.Contains(link)) restore.Add(link);
         if (restore.Count == 0) NewTab(null);
-        foreach (var url in restore) NewTab(url, select: url == restore[^1]);
+        foreach (var url in restore) NewTab(url, select: url == restore[^1], lazy: true);
+        ShowBookmarks();
+        _ = FetchIcons();
         Closed += (_, _) =>
         {
+            library.Flush();
+            foreach (var t in tabs.ToList()) t.Pip?.Close();
             settings.Tabs = tabs.Where(t => !t.Private).Select(t => t.Address?.AbsoluteUri).OfType<string>().ToList();
             settings.Save();
         };
@@ -111,10 +133,12 @@ public sealed partial class MainWindow : Window
 
     // Tabs
 
-    Tab NewTab(Uri? url, bool isPrivate = false, bool select = true, int? at = null)
+    Tab NewTab(Uri? url, bool isPrivate = false, bool select = true, int? at = null, bool lazy = false)
     {
         var view = new WebView2 { Visibility = Visibility.Collapsed };
-        var item = new TabViewItem { Header = isPrivate ? L("Privat", "Private") : L("Neuer Tab", "New tab") };
+        var item = new TabViewItem { Header = isPrivate ? L("Privat", "Private") : url?.Host ?? L("Neuer Tab", "New tab") };
+        if (!isPrivate && url != null && File.Exists(IconFile(url.Host)))
+            item.IconSource = new ImageIconSource { ImageSource = CachedIcon(url.Host) };
         if (isPrivate) item.IconSource = new FontIconSource { Glyph = "" };
         var tab = new Tab(item, view, isPrivate) { Requested = url };
         item.Tag = tab;
@@ -123,22 +147,49 @@ public sealed partial class MainWindow : Window
         tabs.Insert(index, tab);
         Tabs.TabItems.Insert(index, item);
         if (select) Tabs.SelectedItem = item;
-        _ = Setup(tab, url);
+        if (!lazy) Start(tab);
         return tab;
+    }
+
+    void Start(Tab tab)
+    {
+        if (tab.Started) return;
+        tab.Started = true;
+        _ = Setup(tab, tab.Requested);
     }
 
     void Select(Tab tab)
     {
+        if (current is { Core: { } before, Pip: null } && current != tab)
+        {
+            before.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low;
+            current.HiddenAt = Environment.TickCount64;
+        }
+        if (tab.Core is { } core) core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
         current = tab;
-        foreach (var t in tabs) t.View.Visibility = t == tab ? Visibility.Visible : Visibility.Collapsed;
+        Start(tab);
+        foreach (var t in tabs) if (t.Pip == null) t.View.Visibility = t == tab ? Visibility.Visible : Visibility.Collapsed;
+        ShowPipNote();
         Notice.IsOpen = false;
         UpdateChrome();
         if (tab.Address == null) Address.Focus(FocusState.Programmatic);
         else tab.View.Focus(FocusState.Programmatic);
     }
 
+    async void Sleep()
+    {
+        foreach (var tab in tabs.ToList())
+        {
+            if (tab == current || tab.Pip != null || tab.Core is not { } core || core.IsSuspended || core.IsDocumentPlayingAudio ||
+                Environment.TickCount64 - tab.HiddenAt < 5 * 60_000) continue;
+            try { await core.TrySuspendAsync(); }
+            catch (Exception) { }   // shown again meanwhile, or closed
+        }
+    }
+
     void Close(Tab tab)
     {
+        tab.Pip?.Close();
         if (tab.Address is { } url) closed.Push((url.AbsoluteUri, tab.Private));
         var index = tabs.IndexOf(tab);
         tabs.Remove(tab);
@@ -167,6 +218,7 @@ public sealed partial class MainWindow : Window
         }
         else await tab.View.EnsureCoreWebView2Async(env);
         var core = tab.Core!;
+        if (!tab.Private && extensionProfile == null) _ = LoadExtensions(core.Profile);
         // Edge keeps passwords and form data in the profile until PouBrowser has its own manager (Library.kt).
         core.Settings.IsStatusBarEnabled = true;
 
@@ -202,18 +254,28 @@ public sealed partial class MainWindow : Window
             try
             {
                 using var stream = await core.GetFaviconAsync(CoreWebView2FaviconImageFormat.Png);
+                using var copy = new MemoryStream();
+                await stream.AsStreamForRead().CopyToAsync(copy);
+                var bytes = copy.ToArray();
+                if (bytes.Length == 0) { tab.Item.IconSource = null; return; }
                 var image = new BitmapImage();
-                await image.SetSourceAsync(stream);
+                await image.SetSourceAsync(new MemoryStream(bytes).AsRandomAccessStream());
                 tab.Item.IconSource = new ImageIconSource { ImageSource = image };
+                // Kept for the bookmarks bar and restored tabs, as Android keeps them for the start page.
+                if (WebUrl(core.Source) is { } page) await SaveIcon(page.Host, bytes);
             }
             catch (Exception) { tab.Item.IconSource = null; }
         };
         core.ContainsFullScreenElementChanged += (_, _) =>
         {
             var full = core.ContainsFullScreenElement;
+            // A tab in picture in picture leaves the browser window as it is.
+            if (tab.Pip != null) return;
             AppWindow.SetPresenter(full ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Default);
             Tabs.Visibility = Toolbar.Visibility = full ? Visibility.Collapsed : Visibility.Visible;
+            BookmarkBar.Visibility = full || !settings.BookmarkBar ? Visibility.Collapsed : Visibility.Visible;
         };
+        core.ContextMenuRequested += (_, e) => VideoMenu(tab, env, e);
         core.ServerCertificateErrorDetected += (_, e) => CertificateError(tab, e);
         core.BasicAuthenticationRequested += (_, e) => Login(tab, e);
         core.DownloadStarting += (_, e) => Download(tab, e);
@@ -277,7 +339,8 @@ public sealed partial class MainWindow : Window
 
     void Navigating(Tab tab, CoreWebView2NavigationStartingEventArgs e)
     {
-        if (e.Uri == "about:blank") return;
+        // about:blank, and extension pages (options, opened from the extensions menu).
+        if (e.Uri == "about:blank" || e.Uri.StartsWith("chrome-extension://", StringComparison.Ordinal)) return;
         var url = WebUrl(e.Uri);
         void Refuse(string text, Uri? offer = null)
         {
@@ -388,6 +451,7 @@ public sealed partial class MainWindow : Window
             tab.TrustedChain = false;
             tab.UpgradedFrom = null;
             if (!tab.Private && page != null) library.Visited(page, core.DocumentTitle);
+            OfferExtension(tab);
         }
         else if (e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
         {
@@ -611,6 +675,8 @@ public sealed partial class MainWindow : Window
         var added = library.ToggleBookmark(url, current.Core?.DocumentTitle ?? "");
         Show(added ? L("Lesezeichen gesetzt", "Bookmarked") : L("Lesezeichen entfernt", "Bookmark removed"));
         UpdateChrome();
+        ShowBookmarks();
+        _ = FetchIcons();
     }
 
     void Shield_Opening(object sender, object e)
@@ -711,6 +777,17 @@ public sealed partial class MainWindow : Window
         Menu.Items.Add(Toggle(L("Cookie-Banner ablehnen", "Reject cookie banners"), settings.RejectCookies, on => settings.RejectCookies = on));
         Menu.Items.Add(Toggle(L("Nur HTTPS", "HTTPS only"), settings.HttpsOnly, on => settings.HttpsOnly = on));
         Menu.Items.Add(Toggle(L("Dunkle Seiten", "Dark pages"), settings.DarkPages, on => settings.DarkPages = on));
+        var bar = new ToggleMenuFlyoutItem { Text = L("Lesezeichenleiste", "Bookmarks bar"), IsChecked = settings.BookmarkBar, KeyboardAcceleratorTextOverride = "Strg+Umschalt+B" };
+        bar.Click += (_, _) => ToggleBookmarkBar();
+        Menu.Items.Add(bar);
+        var gpu = new ToggleMenuFlyoutItem { Text = L("Hardwarebeschleunigung", "Hardware acceleration"), IsChecked = settings.HardwareAcceleration };
+        gpu.Click += (_, _) =>
+        {
+            settings.HardwareAcceleration = gpu.IsChecked;
+            settings.Save();
+            Show(L("Gilt nach dem nächsten Start von PouBrowser", "Takes effect when PouBrowser starts again"), lasting: true);
+        };
+        Menu.Items.Add(gpu);
         if (current?.Core is { } core)
         {
             var mute = new ToggleMenuFlyoutItem { Text = L("Tab stumm", "Mute tab"), IsChecked = core.IsMuted };
@@ -719,6 +796,7 @@ public sealed partial class MainWindow : Window
         }
         Menu.Items.Add(new MenuFlyoutSeparator());
         Menu.Items.Add(Item(L("Filterlisten aktualisieren", "Update filter lists"), "", () => _ = blocker.Refresh(force: true)));
+        if (current is { Core: not null } front) Menu.Items.Add(Item(L("Bild im Bild", "Picture in picture"), "", () => StartPip(front)));
         Menu.Items.Add(Item(L("Entwicklertools", "Developer tools"), "", () => current?.Core?.OpenDevToolsWindow(), "F12"));
     }
 
@@ -744,9 +822,106 @@ public sealed partial class MainWindow : Window
         Add(VirtualKey.W, ctrl, () => { if (current != null) Close(current); });
         Add(VirtualKey.L, ctrl, () => { Address.Focus(FocusState.Keyboard); });
         Add(VirtualKey.D, ctrl, () => Star_Click(this, new RoutedEventArgs()));
+        Add(VirtualKey.B, ctrl | shift, ToggleBookmarkBar);
         Add(VirtualKey.Tab, ctrl, () => Step(1));
         Add(VirtualKey.Tab, ctrl | shift, () => Step(-1));
         Root.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
+    }
+
+    void ToggleBookmarkBar()
+    {
+        settings.BookmarkBar = !settings.BookmarkBar;
+        settings.Save();
+        ShowBookmarks();
+    }
+
+    /// <summary>The bookmarks bar under the address bar: click opens here, Ctrl or middle click in a new tab.</summary>
+    void ShowBookmarks()
+    {
+        BookmarkBar.PrimaryCommands.Clear();
+        BookmarkBar.Visibility = settings.BookmarkBar && library.Bookmarks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (BookmarkBar.Visibility == Visibility.Collapsed) return;
+        // Oldest first, as in Chrome: a new bookmark goes to the end of the bar.
+        foreach (var page in Enumerable.Reverse(library.Bookmarks))
+        {
+            if (WebUrl(page.Url) is not { } url) continue;
+            var title = page.Title.Length > 0 ? page.Title : url.Host;
+            var button = new AppBarButton
+            {
+                Label = title.Length > 24 ? title[..23] + "…" : title,
+                Icon = File.Exists(IconFile(url.Host)) ? new ImageIcon { Source = CachedIcon(url.Host) } : new FontIcon { Glyph = "" },
+            };
+            ToolTipService.SetToolTip(button, title + Environment.NewLine + page.Url);
+            void InNewTab() => NewTab(url, current?.Private ?? false, select: false, at: current == null ? null : tabs.IndexOf(current) + 1);
+            button.Click += (_, _) =>
+            {
+                if ((GetAsyncKeyState(0x11) & 0x8000) != 0) InNewTab();
+                else if (current != null) Load(current, url);
+            };
+            button.PointerPressed += (_, e) => { if (e.GetCurrentPoint(button).Properties.IsMiddleButtonPressed) { e.Handled = true; InNewTab(); } };
+            var menu = new MenuFlyout();
+            var open = new MenuFlyoutItem { Text = L("In neuem Tab öffnen", "Open in new tab") };
+            open.Click += (_, _) => InNewTab();
+            var remove = new MenuFlyoutItem { Text = L("Entfernen", "Remove"), Icon = new FontIcon { Glyph = "" } };
+            remove.Click += (_, _) =>
+            {
+                library.RemoveBookmark(page.Url);
+                ShowBookmarks();
+                UpdateChrome();
+            };
+            menu.Items.Add(open);
+            menu.Items.Add(remove);
+            button.ContextFlyout = menu;
+            BookmarkBar.PrimaryCommands.Add(button);
+        }
+    }
+
+    static string IconFile(string host) =>
+        Path.Combine(App.DataFolder, "icons", (host.StartsWith("www.", StringComparison.Ordinal) ? host[4..] : host) + ".img");
+
+    static BitmapImage CachedIcon(string host) =>
+        new(new Uri(IconFile(host))) { CreateOptions = BitmapCreateOptions.IgnoreImageCache, DecodePixelWidth = 32 };
+
+    async Task SaveIcon(string host, byte[] bytes)
+    {
+        var file = IconFile(host);
+        var fresh = !File.Exists(file);
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        await File.WriteAllBytesAsync(file, bytes);
+        if (fresh && library.Bookmarks.Any(b => WebUrl(b.Url) is { } u && IconFile(u.Host) == file)) ShowBookmarks();
+    }
+
+    /// <summary>Bookmarks whose site was not visited since: the site's own /favicon.ico, asked once without cookies.</summary>
+    async Task FetchIcons()
+    {
+        var missing = library.Bookmarks.Select(b => WebUrl(b.Url)).OfType<Uri>()
+            .Where(u => !File.Exists(IconFile(u.Host))).DistinctBy(u => IconFile(u.Host)).ToList();
+        if (missing.Count == 0) return;
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = 1024 * 1024 };
+        var found = false;
+        foreach (var url in missing)
+        {
+            try
+            {
+                using var response = await http.GetAsync("https://" + url.IdnHost + "/favicon.ico");
+                if (!response.IsSuccessStatusCode || response.Content.Headers.ContentType?.MediaType?.StartsWith("image/", StringComparison.Ordinal) != true) continue;
+                var file = IconFile(url.Host);
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                await File.WriteAllBytesAsync(file, await response.Content.ReadAsByteArrayAsync());
+                found = true;
+            }
+            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException) { }
+        }
+        if (found) ShowBookmarks();
+    }
+
+    /// <summary>PouBrowser was started again: its address opens as a tab here, else the window just comes forward.</summary>
+    public void Reopened(string commandLine)
+    {
+        var link = commandLine.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(part => WebUrl(part.Trim('"'))).LastOrDefault(u => u != null);
+        if (link != null) NewTab(link);
+        AppWindow.Show();
+        Activate();
     }
 
     void Step(int by)

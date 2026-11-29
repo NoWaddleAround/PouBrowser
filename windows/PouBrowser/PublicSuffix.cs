@@ -21,10 +21,10 @@ static class PublicSuffix
         foreach (var raw in File.ReadLines(path))
         {
             var line = raw.Trim();
-            if (line.Length == 0 || line.StartsWith("//")) continue;
+            if (line.Length == 0 || line.StartsWith("//", StringComparison.Ordinal)) continue;
             var set = exact;
             if (line.StartsWith('!')) { set = except; line = line[1..]; }
-            else if (line.StartsWith("*.")) { set = wild; line = line[2..]; }
+            else if (line.StartsWith("*.", StringComparison.Ordinal)) { set = wild; line = line[2..]; }
             try { set.Add(idn.GetAscii(line).ToLowerInvariant()); } catch (ArgumentException) { }
         }
         return (exact, wild, except);
@@ -32,6 +32,16 @@ static class PublicSuffix
 
     /// <summary>The registrable domain of <paramref name="host"/>, or null for IP addresses and public suffixes themselves.</summary>
     public static string? Registrable(string host)
+    {
+        if (known.TryGetValue(host, out var site)) return site;
+        if (known.Count >= 4096) known.Clear();   // ponytail: drops the whole cache instead of the oldest entries
+        return known[host] = Lookup(host);
+    }
+
+    /// <summary>Asked for every request the ad blocker sees, so the answers are kept.</summary>
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string?> known = new();
+
+    static string? Lookup(string host)
     {
         host = host.TrimEnd('.').ToLowerInvariant();
         if (host.Length == 0 || IPAddress.TryParse(host.Trim('[', ']'), out _)) return null;

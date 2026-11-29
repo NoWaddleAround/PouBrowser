@@ -264,6 +264,7 @@ sealed class Blocker
     void Activate(FilterEngine built)
     {
         engine = built;
+        Task.Run(built.Warm);
         exempt = ("", 0);
         Version++;
         Status = L("Werbeblocker aktiv · ", "Ad blocker active · ") + built.Count.ToString("N0") + L(" Regeln", " rules");

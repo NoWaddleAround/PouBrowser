@@ -68,8 +68,8 @@ static class BrowserPolicy
         new(h => h == "l.instagram.com", _ => true, ["u"]),
         new(h => h == "out.reddit.com", _ => true, ["url"]),
         new(h => h is "youtube.com" or "www.youtube.com" or "m.youtube.com", p => p == "/redirect", ["q"]),
-        new(h => h.EndsWith(".safelinks.protection.outlook.com"), _ => true, ["url"]),
-        new(h => h == "steamcommunity.com", p => p.StartsWith("/linkfilter"), ["url", "u"]),
+        new(h => h.EndsWith(".safelinks.protection.outlook.com", StringComparison.Ordinal), _ => true, ["url"]),
+        new(h => h == "steamcommunity.com", p => p.StartsWith("/linkfilter", StringComparison.Ordinal), ["url", "u"]),
         new(h => h is "vk.com" or "m.vk.com", p => p == "/away.php", ["to"]),
         new(h => h == "slack-redir.net", p => p == "/link", ["url"]),
     ];
@@ -146,8 +146,8 @@ static class BrowserPolicy
     public static bool IsLocal(string host)
     {
         var name = host.ToLowerInvariant().TrimEnd('.').Trim('[', ']');
-        if (name == "localhost" || name.EndsWith(".localhost") || name.EndsWith(".local")) return true;
-        if (name == "::1" || name.StartsWith("fe80:") || name.StartsWith("fc") || name.StartsWith("fd")) return name.Contains(':');
+        if (name == "localhost" || name.EndsWith(".localhost", StringComparison.Ordinal) || name.EndsWith(".local", StringComparison.Ordinal)) return true;
+        if (name == "::1" || name.StartsWith("fe80:", StringComparison.Ordinal) || name.StartsWith("fc", StringComparison.Ordinal) || name.StartsWith("fd", StringComparison.Ordinal)) return name.Contains(':');
         var parts = name.Split('.');
         if (parts.Length != 4 || !parts.All(p => int.TryParse(p, out _))) return false;
         int a = int.Parse(parts[0]), b = int.Parse(parts[1]);

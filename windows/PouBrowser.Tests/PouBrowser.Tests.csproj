@@ -14,7 +14,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <Compile Include="..\PouBrowser\BrowserPolicy.cs;..\PouBrowser\FilterEngine.cs;..\PouBrowser\PublicSuffix.cs;..\PouBrowser\Library.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="..\PouBrowser\BrowserPolicy.cs;..\PouBrowser\FilterEngine.cs;..\PouBrowser\PublicSuffix.cs;..\PouBrowser\Library.cs;..\PouBrowser\Crx.cs" Link="%(Filename)%(Extension)" />
     <Content Include="..\PouBrowser\Resources\public_suffix_list.dat" Link="Resources\public_suffix_list.dat" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
