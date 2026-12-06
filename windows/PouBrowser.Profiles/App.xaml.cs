@@ -18,7 +18,9 @@ public partial class App : Application
     private readonly HashSet<MainWindow> windows = new();
     private readonly Dictionary<Guid, BrowserHistory> histories = new();
     private readonly Dictionary<Guid, BrowserHttpsMode> httpsModes = new();
-    private Task<CoreWebView2Environment>? environment;
+    private readonly HashSet<Guid> extensionManagers = new();
+    private Task<CoreWebView2Environment>? regularEnvironment;
+    private Task<CoreWebView2Environment>? privateEnvironment;
     private readonly CancellationTokenSource launchShutdown = new();
     private Mutex? launchOwner;
 
@@ -169,17 +171,20 @@ public partial class App : Application
         foreach (var window in windows) window.RefreshStartPages(profile);
     }
 
-    internal async Task<CoreWebView2Environment> GetWebEnvironmentAsync()
+    internal bool TryOpenExtensionManager(BrowserProfile profile) => extensionManagers.Add(profile.Id);
+
+    internal void CloseExtensionManager(BrowserProfile profile) => extensionManagers.Remove(profile.Id);
+
+    internal Task<CoreWebView2Environment> GetWebEnvironmentAsync(bool isPrivate)
     {
-        if (environment is null || environment.IsFaulted)
+        ref var environment = ref (isPrivate ? ref privateEnvironment : ref regularEnvironment);
+        if (environment is null || environment.IsFaulted || environment.IsCanceled)
         {
-            var dataFolder = Path.Combine(DataFolder, "WebView2Profiles");
-            environment = CreateWebEnvironmentAsync(dataFolder);
+            // WebView2 requires separate data folders for different environment options.
+            var folder = Path.Combine(DataFolder, isPrivate ? "WebView2PrivateProfiles" : "WebView2Profiles");
+            var options = new CoreWebView2EnvironmentOptions { AreBrowserExtensionsEnabled = !isPrivate };
+            environment = CoreWebView2Environment.CreateWithOptionsAsync("", folder, options).AsTask();
         }
-
-        return await environment;
+        return environment;
     }
-
-    private static async Task<CoreWebView2Environment> CreateWebEnvironmentAsync(string dataFolder) =>
-        await CoreWebView2Environment.CreateWithOptionsAsync("", dataFolder, new CoreWebView2EnvironmentOptions());
 }

@@ -48,6 +48,7 @@ public sealed partial class MainWindow : Window
         {
             Title += " (Private)";
             HistoryButton.Visibility = Visibility.Collapsed;
+            ExtensionsItem.Visibility = Visibility.Collapsed;
             ReopenClosedTabItem.Visibility = Visibility.Collapsed;
             SearchEngineItem.Visibility = Visibility.Collapsed;
             SharedTabsMenu.Visibility = Visibility.Collapsed;
@@ -153,7 +154,7 @@ public sealed partial class MainWindow : Window
             CoreWebView2? ready = null;
             try
             {
-                var environment = await app.GetWebEnvironmentAsync();
+                var environment = await app.GetWebEnvironmentAsync(isPrivate);
                 if (tab.Closed) return;
                 var webViewProfile = profile.WebViewProfileName(isPrivate);
                 if (webViewProfile is not null)
@@ -402,6 +403,7 @@ public sealed partial class MainWindow : Window
         BlockAdsInTabItem.IsEnabled = core is not null;
         BlockAdsInTabItem.IsChecked = SelectedTab?.BlockAds == true;
         PrivacyMenu.IsEnabled = !isPrivate && core is not null;
+        ExtensionsItem.IsEnabled = !isPrivate && core is not null && SelectedTab?.IsPopup == false;
         FindOnPageItem.IsEnabled = core is not null;
         PrintPageItem.IsEnabled = CanPrintPage;
         SavePdfItem.IsEnabled = CanPrintPage;

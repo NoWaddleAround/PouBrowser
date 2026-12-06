@@ -72,6 +72,7 @@
                             <MenuFlyoutItem Text="Clear site data and cache…" Click="ClearSiteData" />
                         </MenuFlyoutSubItem>
                         <MenuFlyoutSeparator />
+                        <MenuFlyoutItem x:Name="ExtensionsItem" Text="Extensions…" Click="OpenExtensions" />
                         <MenuFlyoutItem x:Name="FindOnPageItem" Text="Find on page…" KeyboardAcceleratorTextOverride="Ctrl+F" Click="FindOnPage" />
                         <MenuFlyoutItem x:Name="PrintPageItem" Text="Print…" KeyboardAcceleratorTextOverride="Ctrl+P" Click="PrintPageClicked" />
                         <MenuFlyoutItem x:Name="SavePdfItem" Text="Save page as PDF…" Click="SavePageAsPdf" />
