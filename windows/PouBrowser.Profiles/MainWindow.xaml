@@ -1,0 +1,82 @@
+<Window
+    x:Class="PouBrowser.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    Title="PouBrowser">
+    <Grid RowDefinitions="Auto,*">
+        <Grid.KeyboardAccelerators>
+            <KeyboardAccelerator Key="L" Modifiers="Control" Invoked="BrowserShortcutInvoked" />
+            <KeyboardAccelerator Key="T" Modifiers="Control" Invoked="BrowserShortcutInvoked" />
+            <KeyboardAccelerator Key="W" Modifiers="Control" Invoked="BrowserShortcutInvoked" />
+            <KeyboardAccelerator Key="T" Modifiers="Control,Shift" Invoked="ReopenClosedTabInvoked" />
+            <KeyboardAccelerator Key="Tab" Modifiers="Control" Invoked="BrowserShortcutInvoked" />
+            <KeyboardAccelerator Key="Tab" Modifiers="Control,Shift" Invoked="BrowserShortcutInvoked" />
+            <KeyboardAccelerator Key="N" Modifiers="Control" Invoked="BrowserShortcutInvoked" />
+            <KeyboardAccelerator Key="N" Modifiers="Control,Shift" Invoked="BrowserShortcutInvoked" />
+            <KeyboardAccelerator Key="F" Modifiers="Control" Invoked="BrowserShortcutInvoked" />
+            <KeyboardAccelerator Key="P" Modifiers="Control" Invoked="BrowserShortcutInvoked" />
+        </Grid.KeyboardAccelerators>
+        <Grid ColumnDefinitions="Auto,Auto,Auto,Auto,*,Auto,Auto,Auto,Auto,Auto" ColumnSpacing="6" Padding="8">
+            <Button x:Name="Back" Content="&#x2190;" AutomationProperties.Name="Back" Click="GoBack" />
+            <Button x:Name="Forward" Grid.Column="1" Content="&#x2192;" AutomationProperties.Name="Forward" Click="GoForward" />
+            <Button x:Name="Reload" Grid.Column="2" Content="&#x21BB;" AutomationProperties.Name="Reload" Click="ReloadPage" />
+            <Button x:Name="SiteInfoButton" Grid.Column="3" Click="OpenSiteInfo"
+                    AutomationProperties.Name="Site information" ToolTipService.ToolTip="Site information">
+                <SymbolIcon x:Name="SiteInfoIcon" Symbol="Globe" />
+            </Button>
+            <TextBox x:Name="Address" Grid.Column="4" PlaceholderText="Search or enter an address"
+                     AutomationProperties.Name="Address" KeyDown="AddressKeyDown" />
+            <Button x:Name="Go" Grid.Column="5" Content="Go" Click="GoToAddress" />
+            <SplitButton Grid.Column="6" Content="Bookmarks" Click="OpenBookmarks">
+                <SplitButton.Flyout>
+                    <MenuFlyout>
+                        <MenuFlyoutItem Text="Bookmark this page" Click="BookmarkPage" />
+                        <MenuFlyoutItem Text="Remove this page's bookmark" Click="RemovePageBookmark" />
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem Text="Import bookmarks…" Click="ImportBookmarks" />
+                        <MenuFlyoutItem Text="Export bookmarks…" Click="ExportBookmarks" />
+                    </MenuFlyout>
+                </SplitButton.Flyout>
+            </SplitButton>
+            <Button x:Name="HistoryButton" Grid.Column="7" Content="History" Click="OpenHistory" />
+            <SplitButton x:Name="DownloadsButton" Grid.Column="8" Click="OpenDownloads"
+                         AutomationProperties.Name="Downloads" ToolTipService.ToolTip="Downloads">
+                <SymbolIcon Symbol="Download" />
+                <SplitButton.Flyout>
+                    <MenuFlyout>
+                        <MenuFlyoutItem x:Name="DownloadFolderItem" Text="Change download folder…" Click="ChangeDownloadFolder" />
+                    </MenuFlyout>
+                </SplitButton.Flyout>
+            </SplitButton>
+            <SplitButton Grid.Column="9" Content="New window" Click="OpenWindow">
+                <SplitButton.Flyout>
+                    <MenuFlyout>
+                        <MenuFlyoutItem Text="New regular window" Click="OpenRegularWindow" />
+                        <MenuFlyoutItem Text="New private window" KeyboardAcceleratorTextOverride="Ctrl+Shift+N" Click="OpenPrivateWindow" />
+                        <MenuFlyoutItem x:Name="ReopenClosedTabItem" Text="Reopen closed tab"
+                                        KeyboardAcceleratorTextOverride="Ctrl+Shift+T" Click="ReopenClosedTabClicked" />
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem Text="Open browser profile…" Click="OpenProfile" />
+                        <MenuFlyoutItem Text="Create browser profile…" Click="CreateProfile" />
+                        <MenuFlyoutItem x:Name="SearchEngineItem" Text="Search engine…" Click="ChooseSearchEngine" />
+                        <MenuFlyoutSubItem x:Name="SharedTabsMenu" Text="Tab shares">
+                            <MenuFlyoutItem Text="Open tab share…" Click="ImportSharedTabs" />
+                            <MenuFlyoutItem Text="Export tabs in this window…" Click="ExportSharedTabs" />
+                        </MenuFlyoutSubItem>
+                        <MenuFlyoutSubItem x:Name="PrivacyMenu" Text="Privacy">
+                            <MenuFlyoutItem Text="Tracking prevention…" Click="OpenTrackingPrevention" />
+                            <MenuFlyoutItem Text="Clear site data and cache…" Click="ClearSiteData" />
+                        </MenuFlyoutSubItem>
+                        <MenuFlyoutSeparator />
+                        <MenuFlyoutItem x:Name="FindOnPageItem" Text="Find on page…" KeyboardAcceleratorTextOverride="Ctrl+F" Click="FindOnPage" />
+                        <MenuFlyoutItem x:Name="PrintPageItem" Text="Print…" KeyboardAcceleratorTextOverride="Ctrl+P" Click="PrintPageClicked" />
+                        <MenuFlyoutItem x:Name="SavePdfItem" Text="Save page as PDF…" Click="SavePageAsPdf" />
+                        <MenuFlyoutItem x:Name="DeveloperToolsItem" Text="Developer tools" Click="OpenDeveloperTools" />
+                    </MenuFlyout>
+                </SplitButton.Flyout>
+            </SplitButton>
+        </Grid>
+        <TabView x:Name="Tabs" Grid.Row="1" IsAddTabButtonVisible="True" CanDragTabs="False"
+                 AddTabButtonClick="AddTabClicked" TabCloseRequested="TabCloseRequested" SelectionChanged="SelectionChanged" />
+    </Grid>
+</Window>

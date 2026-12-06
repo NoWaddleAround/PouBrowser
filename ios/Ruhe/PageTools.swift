@@ -121,10 +121,10 @@ struct ReaderView: View {
             }
             .ignoresSafeArea(edges: .bottom)
             .navigationTitle(L("Lesemodus", "Reader mode"))
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button(L("Fertig", "Done")) { dismiss() } }
-                ToolbarItemGroup(placement: .topBarLeading) {
+                ToolbarItemGroup(placement: .browserLeading) {
                     Button(voice.speaking ? L("Vorlesen stoppen", "Stop reading") : L("Vorlesen", "Read aloud"),
                            systemImage: voice.speaking ? "stop.fill" : "speaker.wave.2") {
                         voice.toggle(article.title + ".\n" + article.text, language: article.language)
@@ -213,26 +213,53 @@ final class ReaderVoice: NSObject, AVSpeechSynthesizerDelegate {
     }
 }
 
-struct ReaderPage: UIViewRepresentable {
+#if os(macOS)
+typealias ReaderPageRepresentable = NSViewRepresentable
+#else
+typealias ReaderPageRepresentable = UIViewRepresentable
+#endif
+
+struct ReaderPage: ReaderPageRepresentable {
     let html: String
     let base: URL
     let open: (URL) -> Void
+    #if os(macOS)
+    var search = ""
+    var searchRequest = 0
+    #else
     var findable = false
+    #endif
 
-    func makeUIView(context: Context) -> WKWebView {
+    #if os(macOS)
+    func makeNSView(context: Context) -> WKWebView { makeWebView(context: context) }
+    func updateNSView(_ view: WKWebView, context: Context) { updateWebView(view, context: context) }
+    #else
+    func makeUIView(context: Context) -> WKWebView { makeWebView(context: context) }
+    func updateUIView(_ view: WKWebView, context: Context) { updateWebView(view, context: context) }
+    #endif
+
+    private func makeWebView(context: Context) -> WKWebView {
         context.coordinator.html = html
         let config = WKWebViewConfiguration()
         config.defaultWebpagePreferences.allowsContentJavaScript = false
         config.websiteDataStore = .nonPersistent()
         let view = WKWebView(frame: .zero, configuration: config)
         view.navigationDelegate = context.coordinator
+        #if os(iOS)
         view.isFindInteractionEnabled = findable
+        #endif
         view.loadHTMLString(html, baseURL: base)
         return view
     }
 
     /// The reader's size and colours changed: same article, new style.
-    func updateUIView(_ view: WKWebView, context: Context) {
+    private func updateWebView(_ view: WKWebView, context: Context) {
+        #if os(macOS)
+        if context.coordinator.searchRequest != searchRequest {
+            context.coordinator.searchRequest = searchRequest
+            if !search.isEmpty { view.find(search, configuration: WKFindConfiguration()) { _ in } }
+        }
+        #endif
         guard context.coordinator.html != html else { return }
         context.coordinator.html = html
         view.loadHTMLString(html, baseURL: base)
@@ -243,6 +270,9 @@ struct ReaderPage: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         let open: (URL) -> Void
         var html = ""
+        #if os(macOS)
+        var searchRequest = 0
+        #endif
         init(open: @escaping (URL) -> Void) { self.open = open }
 
         func webView(_ webView: WKWebView, decidePolicyFor action: WKNavigationAction) async -> WKNavigationActionPolicy {

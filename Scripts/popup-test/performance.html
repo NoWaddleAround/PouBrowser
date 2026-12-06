@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Performance-Test für PouBrowser</title>
+<h1>Performance-Test</h1>
+<p>Die langsame Datei erscheint nach ca. 1,5 Sekunden. Aktualisiere die Performance-Ansicht danach.</p>
+<button id="load">Ressourcen erneut laden</button>
+<p id="result" role="status"></p>
+<script>
+    const result = document.getElementById('result');
+    let runs = 0;
+    async function load() {
+        const run = ++runs;
+        result.textContent = 'Ressourcen werden geladen …';
+        const requests = ['/page2.html', '/clicks.html', '/performance-missing'];
+        const responses = requests.map(path => fetch(path + '?fixture=' + run, { cache: 'no-store' }));
+        responses.push(fetch('/performance-cache.txt'));
+        const statuses = await Promise.all(responses.map(response => response
+            .then(async item => { await item.arrayBuffer(); return item.status; })
+            .catch(() => 'Netzwerkfehler')));
+        if (run === runs) result.textContent = 'HTTP-Status der Anfragen: ' + statuses.join(', ');
+    }
+    document.getElementById('load').addEventListener('click', load);
+    load();
+</script>

@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DOM search test</title>
+<style>
+    html { scroll-behavior: smooth; }
+    body { font: 1rem system-ui; margin: 1.5rem; }
+    iframe { display: block; width: min(100%, 28rem); height: 6rem; margin-block: 0.75rem; }
+    #late-target { margin-block: 80vh 2rem; }
+</style>
+<main id="main-document">
+    <h1>DOM search test</h1>
+    <p>Find <code>#late-target</code>, <code>late search target</code>, or <code>//footer/button</code>.</p>
+    <p id="shadow-host"></p>
+    <div id="many-elements" hidden></div>
+    <footer><button id="late-target" data-purpose="offscreen">Late search target</button></footer>
+</main>
+<script>
+    const main = document.querySelector('main');
+    const frame = new URLSearchParams(location.search).get('frame');
+    if (['same', 'other', 'next'].includes(frame)) {
+        const button = document.createElement('button');
+        button.id = `${frame}-frame-target`;
+        button.textContent = `${frame} frame search target`;
+        const next = document.createElement('a');
+        next.href = `?frame=${frame === 'next' ? 'same' : 'next'}`;
+        next.textContent = 'Navigate this frame';
+        main.replaceChildren(button, ' ', next);
+    } else {
+        const sameFrame = document.createElement('iframe');
+        sameFrame.title = 'Same-origin search frame';
+        sameFrame.src = 'dom-search.html?frame=same';
+        document.querySelector('#shadow-host').after(sameFrame);
+        const shadowTarget = document.createElement('button');
+        shadowTarget.id = 'shadow-target';
+        shadowTarget.textContent = 'Open shadow target';
+        document.querySelector('#shadow-host').attachShadow({ mode: 'open' }).append(shadowTarget);
+        const filler = document.querySelector('#many-elements');
+        for (let i = 0; i < 620; i++) {
+            const node = document.createElement('span');
+            node.className = 'many-matches';
+            filler.append(node);
+        }
+        if (['localhost', '127.0.0.1'].includes(location.hostname)) {
+            const alternate = new URL(location.href);
+            alternate.hostname = location.hostname === 'localhost' ? '127.0.0.1' : 'localhost';
+            alternate.search = '?frame=other';
+            const otherFrame = document.createElement('iframe');
+            otherFrame.title = 'Cross-origin search frame';
+            otherFrame.src = alternate;
+            sameFrame.after(otherFrame);
+        }
+    }
+</script>
+</html>

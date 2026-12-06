@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Tab audio test</title>
+<h1>Tab audio test</h1>
+<p>Open this page in two tabs. Start both tones, then mute one tab in the browser.</p>
+<label>Tone
+    <select id="frequency">
+        <option value="440">440 Hz</option>
+        <option value="660">660 Hz</option>
+    </select>
+</label>
+<button id="toggle">Start tone</button>
+<span id="elapsed">Stopped</span>
+<script>
+    const frequency = document.querySelector('#frequency');
+    const toggle = document.querySelector('#toggle');
+    const elapsed = document.querySelector('#elapsed');
+    const audio = new AudioContext();
+    const volume = audio.createGain();
+    volume.gain.value = 0.035;
+    volume.connect(audio.destination);
+    let oscillator = null;
+    let startedAt;
+
+    toggle.addEventListener('click', async () => {
+        toggle.disabled = true;
+        try {
+            if (oscillator) {
+                oscillator.stop();
+                oscillator = null;
+                toggle.textContent = 'Start tone';
+                elapsed.textContent = 'Stopped';
+                return;
+            }
+            await audio.resume();
+            const tone = audio.createOscillator();
+            tone.frequency.value = Number(frequency.value);
+            tone.connect(volume);
+            startedAt = audio.currentTime;
+            tone.start();
+            oscillator = tone;
+            toggle.textContent = 'Stop tone';
+        } catch (error) {
+            elapsed.textContent = error.message;
+        } finally {
+            toggle.disabled = false;
+        }
+    });
+    setInterval(() => {
+        if (oscillator) elapsed.textContent = `Playing for ${Math.floor(audio.currentTime - startedAt)} s`;
+    }, 250);
+</script>

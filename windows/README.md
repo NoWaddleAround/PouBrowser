@@ -1,5 +1,16 @@
 # PouBrowser für Windows
 
+Die beiden Windows-Projekte lassen sich separat bauen. Führe die Befehle in diesem Verzeichnis aus.
+
+| Projekt | Start | Schwerpunkt |
+|---|---|---|
+| `PouBrowser/PouBrowser.csproj` | `dotnet run --project PouBrowser` | Werbeblocker, Chrome-Erweiterungen, Bild-in-Bild |
+| `PouBrowser.Profiles/PouBrowser.csproj` | `dotnet run --project PouBrowser.Profiles/PouBrowser.csproj -p:Platform=x64 -r win-x64` | Benannte Profile, mehrere Fenster, Berechtigungen, Lesezeichenimport und Tab-Freigaben |
+
+Der Profil-Build legt seinen WebView2-Speicher in `%LOCALAPPDATA%\PouBrowser\WebView2Profiles` ab. Der bestehende Build verwendet weiterhin `%LOCALAPPDATA%\PouBrowser\WebView2`. Beide erzeugen eine eigene `PouBrowser.exe`. Die Anleitung zur Standardbrowser-Registrierung in [Docs/Windows.md](../Docs/Windows.md) gilt für die EXE aus `PouBrowser.Profiles`.
+
+## Build mit Werbeblocker und Erweiterungen
+
 WinUI 3 + WebView2 in C#, nach der Anleitung in `../Docs/Windows.md`. Vorlage ist die Android-App: `BrowserPolicy.cs` und `FilterEngine.cs` sind Übertragungen der Kotlin-Dateien, die Seitenskripte kommen ungeteilt aus `../ios/Ruhe/Resources` und `../android/app/src/main/assets/browser.js`.
 
 Braucht das .NET-SDK 10 und Windows 10/11 (WebView2 ist dort schon installiert). Visual Studio ist nicht nötig:

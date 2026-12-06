@@ -1,0 +1,7 @@
+{
+  "name": "PouBrowser Home Screen test",
+  "short_name": "Home Screen test",
+  "id": "./home-screen.html",
+  "start_url": "./home-screen.html",
+  "display": "standalone"
+}

@@ -38,10 +38,13 @@ final class Blocker {
     let pageRules = PageRules()
     /// Every tab's controller, so a list compiled later also reaches pages that are already open.
     @ObservationIgnored private let controllers = NSHashTable<WKUserContentController>.weakObjects()
+    @ObservationIgnored private let defaultBlockControllers = NSHashTable<WKUserContentController>.weakObjects()
     @ObservationIgnored private var compiled = [String: WKContentRuleList]()
     /// The user's block list ("Seite sperren"): stays on also where the ad blocker is switched off.
     @ObservationIgnored private var userList: WKContentRuleList?
     @ObservationIgnored private let paused = NSHashTable<WKUserContentController>.weakObjects()
+    @ObservationIgnored private let cookieProtected = NSHashTable<WKUserContentController>.weakObjects()
+    @ObservationIgnored private var thirdPartyCookieRule: WKContentRuleList?
     private(set) var status = L("Werbeblocker startet …", "Ad blocker starting …")
     private(set) var isUpdating = false
     /// Opens once the already-compiled lists from the store are attached, so cold-restored tabs do not load unfiltered.
@@ -76,9 +79,12 @@ final class Blocker {
     }
 
     /// Gives a new tab's controller the compiled lists and keeps it up to date.
-    func attach(to controller: WKUserContentController) {
+    func attach(to controller: WKUserContentController, usesDefaultBlocks: Bool) {
         if !Session.off("noLists") { Self.lists.compactMap { compiled[$0.name] }.forEach(controller.add) }
-        userList.map(controller.add)
+        if usesDefaultBlocks {
+            userList.map(controller.add)
+            defaultBlockControllers.add(controller)
+        }
         controllers.add(controller)
     }
 
@@ -97,7 +103,7 @@ final class Blocker {
             }
         }
         guard sites == blockedSites else { return }
-        for controller in controllers.allObjects {
+        for controller in defaultBlockControllers.allObjects {
             userList.map(controller.remove)
             list.map(controller.add)
         }
@@ -107,19 +113,42 @@ final class Blocker {
     /// Takes the lists off one tab, for a site whose ad blocker the user switched off, or puts them back.
     func setLists(on controller: WKUserContentController, enabled: Bool) {
         guard enabled == paused.contains(controller) else { return }
-        controller.removeAllContentRuleLists()
-        userList.map(controller.add)
         if enabled {
             paused.remove(controller)
             if !Session.off("noLists") { Self.lists.compactMap { compiled[$0.name] }.forEach(controller.add) }
         } else {
             paused.add(controller)
+            compiled.values.forEach(controller.remove)
+        }
+    }
+
+    func setThirdPartyCookieProtection(on controller: WKUserContentController, enabled: Bool) {
+        guard enabled != cookieProtected.contains(controller) else { return }
+        if enabled {
+            cookieProtected.add(controller)
+            thirdPartyCookieRule.map(controller.add)
+        } else {
+            cookieProtected.remove(controller)
+            thirdPartyCookieRule.map(controller.remove)
         }
     }
 
     func start() async {
         guard !starting, !isReady else { return }
         starting = true
+        let cookieRule = """
+            [{"trigger":{"url-filter":"^https?://","load-type":["third-party"]},"action":{"type":"block-cookies"}}]
+            """
+        thirdPartyCookieRule = try? await store.contentRuleList(forIdentifier: "third-party-cookies-v1")
+        if thirdPartyCookieRule == nil {
+            thirdPartyCookieRule = try? await store.compileContentRuleList(forIdentifier: "third-party-cookies-v1",
+                                                                         encodedContentRuleList: cookieRule)
+        }
+        if let thirdPartyCookieRule {
+            cookieProtected.allObjects.forEach { $0.add(thirdPartyCookieRule) }
+        } else {
+            report("FILTER: Drittanbieter-Cookie-Regel konnte nicht geladen werden")
+        }
         if let data = try? Data(contentsOf: InstalledFilters.manifest),
            let saved = try? JSONDecoder().decode(InstalledFilters.self, from: data) {
             installed = saved

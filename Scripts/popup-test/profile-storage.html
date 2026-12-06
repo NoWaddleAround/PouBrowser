@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Browser profile storage test</title>
+<h1>Browser profile storage test</h1>
+<button id="regular">Set regular marker</button>
+<button id="private">Set private marker</button>
+<button id="work">Set work marker</button>
+<button id="personal">Set personal marker</button>
+<button id="read">Read markers</button>
+<button id="clear">Clear markers</button>
+<a href="/profile-storage.html" target="_blank" rel="noopener">Open in another tab</a>
+<p><output id="result" role="status"></output></p>
+<script>
+  const key = 'pou-profile-test';
+  const result = document.querySelector('#result');
+
+  function readMarkers() {
+    const cookie = document.cookie.split('; ').find(entry => entry.startsWith(`${key}=`));
+    const value = cookie?.slice(key.length + 1);
+    result.textContent = `Cookie: ${value || 'none'}; Local storage: ${localStorage.getItem(key) || 'none'}`;
+  }
+
+  function setMarkers(value) {
+    document.cookie = `${key}=${value}; Path=/; Max-Age=86400; SameSite=Lax`;
+    localStorage.setItem(key, value);
+    readMarkers();
+  }
+
+  document.querySelector('#regular').onclick = () => setMarkers('regular');
+  document.querySelector('#private').onclick = () => setMarkers('private');
+  document.querySelector('#work').onclick = () => setMarkers('work');
+  document.querySelector('#personal').onclick = () => setMarkers('personal');
+  document.querySelector('#read').onclick = readMarkers;
+  document.querySelector('#clear').onclick = () => {
+    document.cookie = `${key}=; Path=/; Max-Age=0; SameSite=Lax`;
+    localStorage.removeItem(key);
+    readMarkers();
+  };
+  readMarkers();
+</script>
+</html>

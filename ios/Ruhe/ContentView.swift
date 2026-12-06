@@ -1,36 +1,63 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+#else
+import SafariServices
 import UIKit
-import UniformTypeIdentifiers
+#endif
 import WebKit
 
 struct ContentView: View {
-    @State private var session = Session()
+    let session: Session
+    #if os(macOS)
+    @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openBrowserWindow
+    @State private var tabStripWidth = 0.0
+    @State private var groupingTab: Browser?
+    @State private var renamingGroup: UUID?
+    @State private var groupName = ""
+    @State private var showsProtection = false
+    @Environment(\.appearsActive) private var appearsActive
+    @State private var hoveredTab: Browser?
+    @State private var readyHoverTab: Browser?
+    @State private var hoverMouseMonitor: Any?
+    #else
+    let selectProfile: (UUID?) -> Void
+    @AppStorage("addressBarOnTop") private var addressBarOnTop = false
+    @AppStorage("mobileTabBar") private var mobileTabBar = "landscape"
+    @State private var showsBrowserSettings = false
+    @State private var showsExtensionManagement = false
+    @State private var afterMobileSettings: (() -> Void)?
+    @State private var landscape = false
+    @State private var pageShare: BrowserLink.PageShare?
+    #endif
     @State private var address = ""
+    @State private var siteConnection: SiteConnectionDetails?
     @State private var confirmsWipe = false
     @State private var showsTabs = false
     @State private var showsLicenses = false
     @State private var showsQRCode = false
     @State private var article: Browser.Article?
     /// The site waiting for the user's yes to be forgotten.
-    @State private var forgetting: String?
+    @State private var forgetting: (site: String, browser: Browser)?
     @State private var blocking: String?
     @State private var showsSiteLists = false
     @State private var showsPasswords = false
     @State private var showsSync = false
-    @State private var importsExtension = false
-    /// The picker takes folders only when nothing else is allowed (Mac), so folder and .zip are two entries.
-    @State private var extensionTypes: [UTType] = [.folder]
     @State private var focusesNewTab = false
     /// Compact mode: the bars are out while the pointer is on them (or the address field is in use).
     @State private var revealsBars = false
     @State private var barsHeight = 0.0
     @FocusState private var editing: Bool
+    #if os(macOS)
+    @FocusState private var finding: Bool
+    #endif
     @Environment(\.scenePhase) private var scenePhase
 
     /// The tab in front.
     private var browser: Browser { session.current }
 
-    var body: some View {
+    private var browserChrome: some View {
         pages
             // Compact mode: a strip along the top edge brings the bars out over the page.
             .overlay(alignment: .top) {
@@ -47,7 +74,7 @@ struct ContentView: View {
             }
             .animation(.easeOut(duration: 0.2), value: revealsBars || editing)
             // Under the Mac's address field, above the iPhone's.
-            .overlay(alignment: isMac ? .top : .bottom) {
+            .overlay(alignment: suggestionsAlignment) {
                 if !suggestions.isEmpty {
                     SuggestionList(entries: suggestions, library: session.library) { url in
                         editing = false
@@ -83,62 +110,147 @@ struct ContentView: View {
                 if isMac {
                     if !session.compact { macBars }
                 } else {
+                    #if os(iOS)
                     VStack(spacing: 0) {
-                        if !hidesBars { topBar.transition(.move(edge: .top).combined(with: .opacity)) }
+                        if !hidesBars {
+                            if mobileTabBar == "always" || (mobileTabBar == "landscape" && landscape) { tabStrip }
+                            if addressBarOnTop { bar }
+                        }
                     }
                     .frame(maxWidth: .infinity)
                     .background(.bar)
+                    #endif
                 }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
+                #if os(macOS)
+                if browser.showsFindBar { findBar }
+                #endif
                 if isMac, session.devTools != nil {
                     VStack(spacing: 0) {
                         Divider()
-                        DevToolsPanel(browser: browser, pane: devTools).frame(height: 320)
+                        DevToolsPanel(browser: browser, pane: devTools).id(ObjectIdentifier(browser)).frame(height: 320)
                     }
                 }
-                if !isMac { VStack(spacing: 0) {
+                #if os(iOS)
+                VStack(spacing: 0) {
                     if !hidesBars {
                         VStack(spacing: 0) {
                             ProgressView(value: browser.progress)
                                 .opacity(browser.isLoading ? 1 : 0)
                                 .accessibilityHidden(!browser.isLoading)
-                            bar
+                            if !addressBarOnTop { bar }
+                            phoneActions
                         }
                         .transition(.move(edge: .bottom).combined(with: .opacity))
                     }
                 }
                 .frame(maxWidth: .infinity)
-                .background(.bar) }
+                .background(.bar)
+                #endif
             }
             .safeAreaInset(edge: .leading, spacing: 0) {
                 if isMac, session.verticalTabs, !session.compact { tabColumn }
             }
-            .animation(.easeOut(duration: 0.25), value: hidesBars)
-            .onChange(of: browser.address, initial: true) { showAddress() }
-            .onChange(of: editing) {
-                showAddress()
-                if editing && !address.isEmpty {
-                    Task { @MainActor in
-                        UIApplication.shared.sendAction(#selector(UIResponder.selectAll(_:)), to: nil, from: nil, for: nil)
+            #if os(macOS)
+            .overlayPreferenceValue(TabHoverAnchor.self) { anchor in
+                if let anchor, let tab = readyHoverTab, hoveredTab === tab, canPreview(tab) {
+                    GeometryReader { area in
+                        let image = tab.hoverPreview
+                        if let frame = TabHoverPlacement.card(anchor: area[anchor.bounds], in: area.size,
+                                                               besideTab: anchor.vertical, showsImage: image != nil) {
+                            hoverCard(for: tab, image: image, frame: frame)
+                        }
                     }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
                 }
             }
+            .task(id: hoveredTab?.dragID) {
+                guard let tab = hoveredTab else { return }
+                try? await Task.sleep(for: .milliseconds(500))
+                guard !Task.isCancelled, hoveredTab === tab, canPreview(tab), NSEvent.pressedMouseButtons == 0 else { return }
+                readyHoverTab = tab
+                hoverMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { event in
+                    clearHoverPreview()
+                    return event
+                }
+            }
+            .onChange(of: session.profile.showsTabPreviews) { clearHoverPreview() }
+            .onChange(of: appearsActive) { clearHoverPreview() }
+            .onChange(of: session.verticalTabs) { clearHoverPreview() }
+            .onChange(of: session.compact) { clearHoverPreview() }
+            .onDisappear { clearHoverPreview() }
+            #endif
+    }
+
+    var body: some View {
+        browserChrome
+            .animation(.easeOut(duration: 0.25), value: hidesBars)
+            .onChange(of: browser.address, initial: true) {
+                siteConnection = nil
+                #if os(iOS)
+                pageShare = nil
+                #endif
+                showAddress()
+            }
+            .onChange(of: ObjectIdentifier(browser)) {
+                siteConnection = nil
+                #if os(macOS)
+                clearHoverPreview()
+                #else
+                pageShare = nil
+                #endif
+                showAddress()
+            }
+            .onChange(of: browser.navigationRevision) {
+                siteConnection = nil
+                #if os(iOS)
+                pageShare = nil
+                #endif
+            }
+            .onChange(of: session.isProfileHidden) {
+                siteConnection = nil
+                #if os(iOS)
+                if session.isProfileHidden { pageShare = nil }
+                #endif
+                if session.isProfileHidden { showsPasswords = false }
+            }
+            .onChange(of: browser.isLoading) { siteConnection = nil }
+            .onChange(of: editing) {
+                showAddress()
+                if editing { selectAddressText() }
+            }
+            #if os(iOS)
+            .onGeometryChange(for: Bool.self) { $0.size.width > $0.size.height } action: { landscape = $0 }
+            .onChange(of: session.externalNavigationRevision) { revealExternalPage() }
+            .sheet(isPresented: $showsBrowserSettings, onDismiss: runAfterMobileSettings) { phoneSettings }
+            .sheet(isPresented: Binding(get: { session.safariSignIn != nil }, set: {
+                if !$0 { session.safariSignIn = nil }
+            })) {
+                if let url = session.safariSignIn { SafariSignInView(url: url).ignoresSafeArea() }
+            }
             .fullScreenCover(isPresented: $showsTabs, onDismiss: focusNewTab) {
-                TabOverview(session: session) {
-                    session.newTab()
+                TabOverview(session: session) { isPrivate, groupAnchor in
+                    session.newTab(isPrivate: isPrivate, after: groupAnchor)
                     focusesNewTab = true
                 }
             }
+            #endif
             .sheet(isPresented: $showsLicenses) { LicensesView() }
             .sheet(item: $article) { found in ReaderView(article: found) { browser.open($0) } }
             .confirmationDialog(
-                L("Alle Daten von \(forgetting ?? "") löschen und ihre Tabs schließen?", "Delete all data of \(forgetting ?? "") and close its tabs?"),
+                L("Alle Daten von \(forgetting?.site ?? "") löschen und ihre Tabs schließen?", "Delete all data of \(forgetting?.site ?? "") and close its tabs?"),
                 isPresented: Binding(get: { forgetting != nil }, set: { if !$0 { forgetting = nil } }),
                 titleVisibility: .visible
             ) {
                 Button(L("Seite vergessen", "Forget this site"), role: .destructive) {
-                    if let site = forgetting { Task { await session.forget(site: site) } }
+                    if let request = forgetting, session.current === request.browser {
+                        Task {
+                            guard session.current === request.browser else { return }
+                            await session.forget(site: request.site, privateBrowsing: request.browser.isPrivate)
+                        }
+                    }
                 }
             }
             .sheet(isPresented: $showsSiteLists) { SiteListsView(session: session) }
@@ -164,24 +276,37 @@ struct ContentView: View {
                     Button(L("Nur Ton laden (m4a)", "Download sound only (m4a)")) { offer.tab?.download(offer.url, audioOnly: true) }
                 }
             }
-            .sheet(item: Binding(get: { session.sharedFile }, set: { session.sharedFile = $0 })) { shared in
+            #if os(iOS)
+            .sheet(item: Binding(get: { session.sharedFile?.isPrivate == browser.isPrivate ? session.sharedFile : nil },
+                                 set: { session.sharedFile = $0 })) { shared in
                 ShareSheet(file: shared.url).presentationDetents([.medium, .large])
             }
+            .sheet(item: Binding(get: { pageShare.flatMap { isCurrentShare($0) ? $0 : nil } }, set: { pageShare = $0 })) { request in
+                ShareSheet(page: request.address) {
+                    guard isCurrentShare(request), let view = browser.homeScreenWebView(for: request.address),
+                          request.includesDocument(ObjectIdentifier(view)) else { return nil }
+                    return view
+                }
+            }
+            #endif
             .sheet(item: Binding(get: { session.viewedSource }, set: { session.viewedSource = $0 })) { SourceView(source: $0) }
             .sheet(isPresented: Binding(get: { !isMac && session.devTools != nil }, set: { if !$0 { session.devTools = nil } })) {
-                DevToolsPanel(browser: browser, pane: devTools).presentationDetents([.medium, .large])
+                DevToolsPanel(browser: browser, pane: devTools).id(ObjectIdentifier(browser)).presentationDetents([.medium, .large])
+                    .presentationBackgroundInteraction(.enabled(upThrough: .medium))
             }
-            .sheet(isPresented: $showsSync) { SyncView(sync: session.sync) }
-            .sheet(isPresented: $showsPasswords) { PasswordsView(passwords: session.passwords) }
+            .sheet(isPresented: $showsSync) { SyncView(session: session) }
+            .sheet(isPresented: $showsPasswords) { PasswordsView(session: session) }
             .confirmationDialog(
-                L("Passwort für \(session.passwordOffer?.user ?? "") auf \(session.passwordOffer?.host ?? "") speichern?",
-                  "Save the password for \(session.passwordOffer?.user ?? "") on \(session.passwordOffer?.host ?? "")?"),
+                L("Passwort für \(session.passwordOffer?.user ?? "") auf \(session.passwordOffer?.site.address ?? "") speichern?",
+                  "Save the password for \(session.passwordOffer?.user ?? "") on \(session.passwordOffer?.site.address ?? "")?"),
                 isPresented: Binding(get: { session.passwordOffer != nil }, set: { if !$0 { session.passwordOffer = nil } }),
                 titleVisibility: .visible, presenting: session.passwordOffer
             ) { offer in
                 Button(L("Speichern", "Save")) {
+                    guard let origin = browser.committedPasswordOrigin, !browser.isPrivate,
+                          offer.site == .origin(origin) else { return }
                     let status = session.passwords.save(offer)
-                    browser.log("PASSWORT gespeichert für \(offer.host): \(status)")
+                    browser.log("PASSWORT gespeichert für \(offer.site.address): \(status)")
                     browser.show(status == errSecSuccess ? L("Passwort gespeichert", "Password saved") : L("Passwort ließ sich nicht speichern (\(status))", "Could not save the password (\(status))"),
                                  symbol: status == errSecSuccess ? "key.fill" : "exclamationmark.triangle.fill")
                 }
@@ -191,20 +316,23 @@ struct ContentView: View {
                        "It is kept in this device's keychain. Filling it in needs Face ID, Touch ID or the passcode."))
             }
             .sheet(isPresented: Bindable(session).showsLibrary, onDismiss: { session.libraryPage = .bookmarks }) {
-                LibraryView(library: session.library, page: session.libraryPage) { browser.open($0) }
+                LibraryView(session: session, page: session.libraryPage) { browser.open($0) }
             }
             .sheet(isPresented: Bindable(session).showsDownloads) { DownloadsView(session: session) }
             .sheet(isPresented: Bindable(session).showsTabSearch) { TabSearchView(session: session) }
             .sheet(isPresented: $showsQRCode) { if let url = browser.address { QRCodeView(url: url) } }
             .onChange(of: session.addressRequests) {
                 revealsBars = true   // compact mode: the field must be on screen to take the cursor
-                Task { @MainActor in editing = true }
+                if editing { selectAddressText() }
+                else { Task { @MainActor in editing = true } }
             }
+            #if os(macOS)
             .onOpenURL { url in
                 session.openExternal(url)
             }
+            #endif
             // The log shows a jump into another app; the reading position is saved for the way back.
-            .onChange(of: scenePhase) { old, new in
+            .onChange(of: scenePhase, initial: !isMac) { old, new in
                 switch new {
                 case .active: session.appBecameActive()
                 case .inactive: if old == .active { session.appIsLeaving() }
@@ -219,61 +347,84 @@ struct ContentView: View {
                     Task { await session.wipe() }
                 }
             }
-            #if targetEnvironment(macCatalyst)
+            #if os(macOS)
             .focusedSceneValue(\.browserSession, session)
-            // The tab strip takes the title bar's place, as in desktop browsers.
-            .onAppear {
-                for case let scene as UIWindowScene in UIApplication.shared.connectedScenes {
-                    scene.titlebar?.titleVisibility = .hidden
-                    scene.titlebar?.toolbar = nil
+            .alert(renamingGroup == nil ? L("Neue Tabgruppe", "New Tab Group") : L("Tabgruppe umbenennen", "Rename Tab Group"),
+                   isPresented: Binding(get: { groupingTab != nil || renamingGroup != nil }, set: {
+                       if !$0 { groupingTab = nil; renamingGroup = nil }
+                   })) {
+                TextField(L("Gruppenname", "Group Name"), text: $groupName)
+                Button(L("Speichern", "Save")) {
+                    if let groupingTab { session.createGroup(with: [groupingTab], name: groupName) }
+                    if let renamingGroup { session.renameGroup(renamingGroup, to: groupName) }
+                }
+                .disabled(groupName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button(L("Abbrechen", "Cancel"), role: .cancel) {}
+            }
+            #else
+            .focusedSceneValue(\.browserSession, mobileCommandSession)
+            .focusedSceneValue(\.extensionShortcutTab, mobileExtensionShortcutTab)
+            #endif
+            .task {
+                guard !session.isProfileHidden else { return }
+                session.profile.open(session)
+                await session.extensions.start()
+            }
+            #if os(macOS)
+            .onDisappear { session.profile.close(session) }
+            .background { BrowserWindowAnchor(session: session) }
+            .sheet(isPresented: Bindable(session).showsProfiles) {
+                BrowserProfilesView(selectedID: session.profile.id) { id in
+                    if let id {
+                        openBrowserWindow(id: "additional-browser", value: BrowserWindowRoute(profileID: id, windowID: nil))
+                    } else {
+                        openBrowserWindow(id: "browser")
+                    }
                 }
             }
             #endif
-            .fileImporter(isPresented: $importsExtension, allowedContentTypes: extensionTypes) { result in
-                if case .success(let url) = result { Task { await session.extensions.install(from: url) } }
-            }
-            .task { await session.extensions.start() }
             .task { await session.blocker.start() }
     }
 
     /// Installed extensions: a tap runs the extension's button (often its popup). Adding takes an unpacked folder or a .zip.
     private var extensionsMenu: some View {
         Menu {
-            ForEach(session.extensions.installed, id: \.uniqueIdentifier) { context in
+            ForEach(session.extensions.active, id: \.uniqueIdentifier) { context in
                 Button { context.performAction(for: browser) } label: {
                     Label {
                         Text(Extensions.name(of: context))
                     } icon: {
                         if let icon = context.action(for: browser)?.icon(for: CGSize(width: 20, height: 20))
                             ?? context.webExtension.icon(for: CGSize(width: 20, height: 20)) {
-                            Image(uiImage: icon)
+                            Image(browserImage: icon)
                         } else {
                             Image(systemName: "puzzlepiece.extension")
                         }
                     }
                 }
-            }
-            Section {
-                ForEach(session.extensions.installed.filter { $0.optionsPageURL != nil }, id: \.uniqueIdentifier) { context in
-                    Button(L("Einstellungen: ", "Settings: ") + Extensions.name(of: context), systemImage: "slider.horizontal.3") {
-                        if let url = context.optionsPageURL { session.openInNewTab(url) }
-                    }
-                }
-                Button(L("Erweiterung aus Ordner …", "Extension from folder …"), systemImage: "folder.badge.plus") {
-                    extensionTypes = [.folder]
-                    importsExtension = true
-                }
-                Button(L("Erweiterung aus ZIP …", "Extension from ZIP …"), systemImage: "doc.zipper") {
-                    extensionTypes = [.zip]
-                    importsExtension = true
-                }
-                if !session.extensions.installed.isEmpty {
-                    Menu(L("Erweiterung entfernen", "Remove extension"), systemImage: "trash") {
-                        ForEach(session.extensions.installed, id: \.uniqueIdentifier) { context in
-                            Button(Extensions.name(of: context), role: .destructive) { session.extensions.remove(context) }
+                .disabled(browser.isPrivate || browser.isTemporaryPopup)
+                let commands = context.commands.filter { !["_execute_action", "_execute_browser_action", "_execute_page_action"].contains($0.id) }
+                if !commands.isEmpty {
+                    Menu(L("Befehle von \(Extensions.name(of: context))", "\(Extensions.name(of: context)) commands")) {
+                        ForEach(commands, id: \.id) { command in
+                            Button(Extensions.title(of: command)) { session.extensions.run(command, in: context, for: browser) }
                         }
                     }
+                    .disabled(browser.isPrivate || browser.isTemporaryPopup)
                 }
+            }
+            Section {
+                #if os(macOS)
+                Button(L("Erweiterungen verwalten …", "Manage Extensions …"), systemImage: "slider.horizontal.3") {
+                    session.settingsPane = .extensions
+                    openSettings()
+                }
+                #else
+                Button(L("Erweiterungen verwalten …", "Manage Extensions …"), systemImage: "slider.horizontal.3") {
+                    showsExtensionManagement = true
+                    showsBrowserSettings = true
+                }
+                #endif
             }
         } label: {
             Label(L("Erweiterungen", "Extensions"), systemImage: "puzzlepiece.extension").iconFrame()
@@ -281,11 +432,37 @@ struct ContentView: View {
         .help(L("Erweiterungen", "Extensions"))
     }
 
-    private let isMac = ProcessInfo.processInfo.isMacCatalystApp
+    private var isMac: Bool {
+        #if os(macOS)
+        true
+        #else
+        false
+        #endif
+    }
+
+    #if os(macOS)
+    private var findBar: some View {
+        HStack {
+            TextField(L("Auf der Seite suchen", "Find on page"), text: Bindable(browser).findText)
+                .focused($finding)
+                .onAppear { finding = true }
+                .onSubmit { browser.find(.forward) }
+            Button(L("Rückwärts suchen", "Find previous"), systemImage: "chevron.up") { browser.find(.backward) }
+                .labelStyle(.iconOnly)
+            Button(L("Weitersuchen", "Find next"), systemImage: "chevron.down") { browser.find(.forward) }
+                .labelStyle(.iconOnly)
+            Button(L("Fertig", "Done"), systemImage: "xmark") { browser.showsFindBar = false }
+                .labelStyle(.iconOnly)
+                .keyboardShortcut(.cancelAction)
+        }
+        .padding(8)
+        .background(.bar)
+    }
+    #endif
 
     /// While typing something other than the open page's address.
     private var suggestions: [Library.Entry] {
-        guard editing, address != browser.address?.absoluteString else { return [] }
+        guard editing, !browser.isPrivate, address != browser.address?.absoluteString else { return [] }
         return session.library.suggestions(for: address)
     }
 
@@ -294,28 +471,90 @@ struct ContentView: View {
         session.library.toggleBookmark(url, title: browser.label)
     }
 
+    #if os(iOS)
+    private func revealExternalPage() {
+        editing = false
+        focusesNewTab = false
+        afterMobileSettings = nil
+        showsBrowserSettings = false
+        showsExtensionManagement = false
+        showsTabs = false
+        showsLicenses = false
+        showsSiteLists = false
+        showsPasswords = false
+        showsSync = false
+        showsQRCode = false
+        confirmsWipe = false
+        article = nil
+        forgetting = nil
+        blocking = nil
+        siteConnection = nil
+        session.showsLibrary = false
+        session.showsDownloads = false
+        session.showsTabSearch = false
+        session.safariSignIn = nil
+        session.mediaOffer = nil
+        session.sharedFile = nil
+        pageShare = nil
+        session.viewedSource = nil
+        session.devTools = nil
+        session.closeGlance()
+    }
+
+    private var mobileCommandSession: Session? {
+        guard !showsTabs, !showsBrowserSettings, !showsLicenses, !showsSiteLists, !showsPasswords, !showsSync,
+              !showsQRCode, !confirmsWipe, article == nil, forgetting == nil, blocking == nil,
+              !session.showsLibrary, !session.showsDownloads, !session.showsTabSearch,
+              session.safariSignIn == nil, session.passwordOffer == nil, session.mediaOffer == nil,
+              session.sharedFile == nil, session.viewedSource == nil,
+              pageShare == nil,
+              session.glance == nil, session.devTools == nil else { return nil }
+        return session
+    }
+
+    private var mobileExtensionShortcutTab: Browser? {
+        guard mobileCommandSession != nil, !editing, siteConnection == nil, !session.isProfileHidden,
+              browser.hasCommittedPage, !browser.isPrivate, !browser.isTemporaryPopup else { return nil }
+        return browser
+    }
+
+    private func isCurrentShare(_ request: BrowserLink.PageShare) -> Bool {
+        !session.isProfileHidden && request.matches(tab: ObjectIdentifier(browser), revision: browser.navigationRevision,
+                                                     address: browser.address,
+                                                     view: browser.homeScreenWebView(for: request.address).map(ObjectIdentifier.init))
+    }
+    #endif
+
     /// While reading down a page the bars are out of the way. Typing an address and the start page keep them.
     /// The tab in front with its start page or wake-up picture.
     private var page: some View {
         WebViewHost(webView: browser.webView)
             .id(ObjectIdentifier(browser.webView))   // each tab has its own web view and may replace it
             .overlay {
-                if browser.address == nil {
-                    StartPage(library: session.library, status: session.blocker.status + "\n"
-                              + L("\(session.blockedTotal.formatted()) Werbung und Tracker blockiert", "\(session.blockedTotal.formatted()) ads and trackers blocked")) { url in
+                if browser.isTemporaryPopup, browser.address == nil {
+                    ProgressView(L("Anmeldefenster wird geöffnet …", "Opening sign-in window …"))
+                } else if browser.address == nil {
+                    StartPage(library: session.library, status: session.blocker.status,
+                              isPrivate: browser.isPrivate) { url in
                         editing = false
                         browser.open(url)
+                    } search: { text in
+                        editing = false
+                        browser.go(text)
+                    } openInNewTab: { url in
+                        session.openInNewTab(url, inBackground: true, from: browser)
                     }
+                    .id(browser)
                 } else if !browser.hasCommittedPage, let preview = browser.previewImage {
                     // Prevents a white flash while a sleeping tab wakes and restores its page.
                     GeometryReader { geo in
-                        Image(uiImage: preview)
+                        Image(browserImage: preview)
                             .resizable()
                             .scaledToFill()
                             .frame(width: geo.size.width, height: geo.size.height, alignment: .top)
                             .clipped()
                     }
-                    .background(Color(.systemBackground))
+                    .background(Color.browserBackground)
                     .allowsHitTesting(false)
                 }
             }
@@ -329,7 +568,7 @@ struct ContentView: View {
                 HStack(spacing: 0) {
                     pane(pair[0]).frame(width: max(0, geo.size.width * session.splitRatio - 3))
                     Rectangle()
-                        .fill(Color(.separator))
+                        .fill(Color.browserSeparator)
                         .frame(width: 6)
                         .contentShape(.rect)
                         .gesture(DragGesture(coordinateSpace: .named("split")).onChanged {
@@ -357,7 +596,7 @@ struct ContentView: View {
         } else if let view = tab.webView {
             WebViewHost(webView: view).id(ObjectIdentifier(view))
         } else {
-            Color(.systemBackground).onAppear { tab.activate() }
+            Color.browserBackground.onAppear { tab.activate() }
         }
     }
 
@@ -377,7 +616,7 @@ struct ContentView: View {
                         .lineLimit(1)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Button(L("Als Tab öffnen", "Open as Tab"), systemImage: "plus.square.on.square") { session.keepGlance() }
-                        .keyboardShortcut("o")
+                        .keyboardShortcut(BrowserMenuShortcut.openPreview.binding)
                     Button(L("Schließen", "Close"), systemImage: "xmark") { session.closeGlance() }
                         .labelStyle(.iconOnly)
                         .keyboardShortcut(.cancelAction)
@@ -398,36 +637,71 @@ struct ContentView: View {
 
     private var hidesBars: Bool { browser.barsHidden && !editing && browser.address != nil && !isMac }
 
+    private var suggestionsAlignment: Alignment {
+        #if os(iOS)
+        addressBarOnTop ? .top : .bottom
+        #else
+        .top
+        #endif
+    }
+
     /// Site name while reading, full address while editing.
     private func showAddress() {
         let url = browser.address
         address = (editing ? url?.absoluteString : url?.host?.replacing(/^www\./, with: "")) ?? ""
     }
 
-    /// Top: moving through pages and what the app does. Bottom, in thumb reach: the address and the tabs.
-    private var topBar: some View {
+    private func selectAddressText() {
+        guard !address.isEmpty else { return }
+        Task { @MainActor in
+            guard editing else { return }
+            #if os(macOS)
+            NSApp.sendAction(#selector(NSText.selectAll(_:)), to: nil, from: nil)
+            #else
+            UIApplication.shared.sendAction(#selector(UIResponder.selectAll(_:)), to: nil, from: nil, for: nil)
+            #endif
+        }
+    }
+
+    #if os(iOS)
+    private func closeMobileSettings(then action: @escaping () -> Void) {
+        afterMobileSettings = action
+        showsBrowserSettings = false
+    }
+
+    private func runAfterMobileSettings() {
+        showsExtensionManagement = false
+        let action = afterMobileSettings
+        afterMobileSettings = nil
+        action?()
+    }
+
+    private var phoneActions: some View {
         HStack(spacing: 4) {
-            icon(L("Zurück", "Back"), "chevron.backward") { browser.webView.goBack() }
-                .disabled(!browser.canGoBack)
-            icon(L("Vorwärts", "Forward"), "chevron.forward") { browser.webView.goForward() }
-                .disabled(!browser.canGoForward)
+            historyButton(backward: true)
+            historyButton(backward: false)
             Spacer()
             if browser.hasVideo && session.floatsVideo {
                 icon(L("Bild-in-Bild", "Picture in Picture"), "pip.enter") { browser.toggleFloat() }
             }
             extensionsMenu
+            if browser.address != nil {
+                Menu { siteProtection } label: {
+                    Label(L("Website-Schutz", "Website Protection"), systemImage: "shield.lefthalf.filled")
+                        .iconFrame()
+                        .blockedBadge(browser.protectionLog.count)
+                }
+                .accessibilityValue(protectionSummary)
+            }
             Menu {
                 phoneMenu
             } label: {
-                Label(L("Einstellungen", "Settings"), systemImage: "gearshape").iconFrame()
-                    .blockedBadge(browser.blocked)
+                Label(L("Menü", "Menu"), systemImage: "ellipsis").iconFrame()
             }
-            .accessibilityValue(L("\(browser.blocked) blockiert", "\(browser.blocked) blocked"))
-            icon(L("Alles löschen", "Clear everything"), "flame") { confirmsWipe = true }
-                .tint(.red)
         }
         .padding(.horizontal, 8)
     }
+    #endif
 
     /// What applies to the site in front: the shield in the Mac's address field, part of the gear menu on the phone.
     /// Mac: the shield in the address field. The iPhone's gear menu shows the same parts, the rarer ones a level down.
@@ -439,8 +713,13 @@ struct ContentView: View {
         }
     }
 
+    private var protectionSummary: String {
+        let count = browser.protectionLog.count.formatted()
+        return L("\(count) von PouBrowser blockiert", "\(count) blocked by PouBrowser")
+    }
+
     private var zoomRow: some View {
-        Section(L("\(browser.blocked) blockiert auf dieser Seite", "\(browser.blocked) blocked on this page")) {
+        Section(L("Seitenzoom", "Page Zoom")) {
             ControlGroup {
                 Button(L("Kleiner", "Smaller"), systemImage: "minus.magnifyingglass") { browser.changeZoom(by: -0.1) }
                 Button("\(Int((browser.zoom * 100).rounded())) %") { browser.changeZoom(by: nil) }
@@ -451,15 +730,33 @@ struct ContentView: View {
 
     /// What one does with the page: keep it, pass it on, search or read it.
     @ViewBuilder private var pageActions: some View {
-        if let pageURL = browser.address {
+        let tab = browser
+        if let pageURL = tab.address {
             if session.library.isBookmarked(pageURL) {
                 Button(L("Lesezeichen entfernen", "Remove bookmark"), systemImage: "star.slash") { toggleBookmark() }
             } else {
                 Button(L("Lesezeichen hinzufügen", "Add bookmark"), systemImage: "star") { toggleBookmark() }
             }
+            #if os(iOS)
+            if BrowserLink.webURL(pageURL) != nil {
+                let revision = tab.navigationRevision
+                let document = tab.homeScreenWebView(for: pageURL).map(ObjectIdentifier.init)
+                Button(L("Seite teilen", "Share page"), systemImage: "square.and.arrow.up") {
+                    if let request = BrowserLink.PageShare(address: pageURL, tab: ObjectIdentifier(tab), revision: revision,
+                                                           documentView: document), isCurrentShare(request) {
+                        pageShare = request
+                    }
+                }
+            } else if pageURL.user == nil, pageURL.password == nil {
+                ShareLink(item: pageURL) {
+                    Label(L("Seite teilen", "Share page"), systemImage: "square.and.arrow.up")
+                }
+            }
+            #else
             ShareLink(item: pageURL) {
                 Label(L("Seite teilen", "Share page"), systemImage: "square.and.arrow.up")
             }
+            #endif
             Button(L("QR-Code", "QR code"), systemImage: "qrcode") { showsQRCode = true }
             if browser.hasCommittedPage {
                 Button(L("Auf der Seite suchen", "Find on page"), systemImage: "magnifyingglass") {
@@ -514,8 +811,35 @@ struct ContentView: View {
                 Toggle(isOn: Bindable(browser).filteringAllowed) {
                     Label(L("Werbeblocker auf dieser Seite", "Ad blocker on this site"), systemImage: "shield.lefthalf.filled")
                 }
-                Toggle(isOn: Bindable(browser).desktopMode) {
-                    Label(L("Desktop-Webseite", "Desktop site"), systemImage: "desktopcomputer")
+                if !browser.isPrivate, let site = Browser.site(pageURL) {
+                    Toggle(L("Drittanbieter-Cookies blockieren", "Block third-party cookies"), isOn: Binding(
+                        get: { !session.thirdPartyCookieExceptions.contains(site) },
+                        set: { session.setThirdPartyCookiesAllowed(!$0, for: site) }
+                    ))
+                }
+                if !browser.isPrivate, !browser.isTemporaryPopup, let origin = browser.committedPermissionOrigin {
+                    let tab = browser
+                    let revision = tab.navigationRevision
+                    Menu(L("Website-Berechtigungen", "Website Permissions"), systemImage: "lock.shield") {
+                        ForEach(SitePermission.supported) { permission in
+                            Picker(permission.title, selection: Binding(
+                                get: { session.profile.sitePermissions.choice(permission, on: origin) },
+                                set: { choice in
+                                    guard tab.navigationRevision == revision, tab.committedPermissionOrigin == origin else { return }
+                                    session.setSitePermissions([permission: choice], on: origin)
+                                }
+                            ))
+                            {
+                                ForEach(SitePermissionChoice.allCases) { Text($0.title).tag($0) }
+                            }
+                        }
+                    }
+                }
+                if !isMac {
+                    Toggle(isOn: Bindable(browser).desktopMode) {
+                        Label(L("Desktop-Webseite", "Desktop site"), systemImage: "desktopcomputer")
+                    }
+                    Text(protectionSummary)
                 }
             }
             if browser.hasCommittedPage {
@@ -539,7 +863,7 @@ struct ContentView: View {
                         Label(L("Beim Schließen vergessen", "Forget when closed"), systemImage: "flame")
                     }
                     Button(L("Seite vergessen …", "Forget this site …"), systemImage: "flame", role: .destructive) {
-                        forgetting = site
+                        forgetting = (site, browser)
                     }
                     Button(L("Seite sperren …", "Block this site …"), systemImage: "nosign", role: .destructive) {
                         blocking = site
@@ -549,25 +873,19 @@ struct ContentView: View {
         }
     }
 
-    /// iPhone gear: what is used often stays on top, protection switches and app settings are one level down.
+    #if os(iOS)
     @ViewBuilder private var phoneMenu: some View {
         if browser.address != nil {
             zoomRow
             Section { pageActions }
-            Menu {
-                siteProtection
-            } label: {
-                Label(L("Schutz · \(browser.blocked) blockiert", "Protection · \(browser.blocked) blocked"),
-                      systemImage: "shield.lefthalf.filled")
-            }
         }
         Section { appActions }
-        Menu {
-            appPreferences
-        } label: {
-            Label(L("Einstellungen", "Settings"), systemImage: "gearshape")
+        Button(L("Einstellungen", "Settings"), systemImage: "gearshape") {
+            showsExtensionManagement = false
+            showsBrowserSettings = true
         }
     }
+    #endif
 
     private func showReader() {
         let tab = browser
@@ -603,14 +921,81 @@ struct ContentView: View {
         Button(L("Downloads", "Downloads"), systemImage: "arrow.down.circle") { session.showsDownloads = true }
     }
 
-    @ViewBuilder private var appPreferences: some View {
-        Picker(L("Suchmaschine", "Search engine"), systemImage: "magnifyingglass", selection: Bindable(session).searchEngine) {
-            ForEach(SearchEngine.all, id: \.name) { Text($0.name).tag($0.name) }
+    #if os(iOS)
+    private var phoneSettings: some View {
+        NavigationStack {
+            Form {
+                Section(L("Standardbrowser", "Default Browser")) {
+                    if let settings = URL(string: UIApplication.openDefaultApplicationsSettingsURLString) {
+                        Link(destination: settings) {
+                            Label(L("Standard-Apps öffnen …", "Open Default Apps …"), systemImage: "globe")
+                        }
+                    }
+                    Text(L("Wähle unter „Browser-App“ PouBrowser. Die Auswahl ist in von Apple freigegebenen Builds verfügbar.",
+                           "Choose PouBrowser under Browser App. The option is available in builds authorized by Apple."))
+                        .foregroundStyle(.secondary)
+                }
+                NavigationLink {
+                    BrowserProfilesView(selectedID: session.profile.id) { id in
+                        if id != session.profile.id { closeMobileSettings { selectProfile(id) } }
+                    }
+                } label: {
+                    LabeledContent {
+                        Text(session.profileName)
+                    } label: {
+                        Label(L("Browserprofile", "Browser Profiles"), systemImage: "person.crop.circle")
+                    }
+                }
+                Section(L("Tabs und Symbolleiste", "Tabs and Toolbar")) {
+                    Toggle(L("Schnellzugriffe auf der Startseite anzeigen", "Show shortcuts on the start page"),
+                           isOn: Bindable(session.library).showsStartPageShortcuts)
+                    Picker(L("Adressleiste", "Address Bar"), selection: $addressBarOnTop) {
+                        Text(L("Oben", "Top")).tag(true)
+                        Text(L("Unten", "Bottom")).tag(false)
+                    }
+                    Picker(L("Tab-Leiste", "Tab Bar"), selection: $mobileTabBar) {
+                        Text(L("Aus", "Off")).tag("off")
+                        Text(L("Im Querformat", "Landscape")).tag("landscape")
+                        Text(L("Immer", "Always")).tag("always")
+                    }
+                    Picker(L("Inaktive Tabs schließen", "Close Inactive Tabs"), selection: Binding(
+                        get: { session.closesInactiveTabs }, set: { session.closesInactiveTabs = $0 }
+                    )) {
+                        Text(L("Manuell", "Manually")).tag(0)
+                        Text(L("Nach einem Tag", "After One Day")).tag(1)
+                        Text(L("Nach einer Woche", "After One Week")).tag(7)
+                        Text(L("Nach 30 Tagen", "After 30 Days")).tag(30)
+                    }
+                }
+                Button {
+                    showsExtensionManagement = true
+                } label: {
+                    Label(L("Erweiterungen", "Extensions"), systemImage: "puzzlepiece.extension")
+                }
+                appPreferences
+            }
+            .navigationDestination(isPresented: $showsExtensionManagement) {
+                ExtensionManagementView(session: session).navigationTitle(L("Erweiterungen", "Extensions"))
+            }
+            .navigationTitle(L("Einstellungen", "Settings"))
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L("Fertig", "Done")) { showsBrowserSettings = false }
+                }
+            }
         }
-        .pickerStyle(.menu)
-        Button(L("Ausnahmen und Sperrliste", "Exceptions and block list"), systemImage: "list.bullet.rectangle") { showsSiteLists = true }
-        Button(L("Passwörter", "Passwords"), systemImage: "key") { showsPasswords = true }
-        Button(L("Synchronisierung", "Sync"), systemImage: "arrow.triangle.2.circlepath") { showsSync = true }
+    }
+
+    @ViewBuilder private var appPreferences: some View {
+        SearchEngineSettings(profile: session.profile)
+        NavigationLink {
+            SiteListsView(session: session, inSettings: true).navigationTitle(L("Website-Ausnahmen", "Website Exceptions"))
+        } label: {
+            Label(L("Website-Ausnahmen", "Website Exceptions"), systemImage: "list.bullet.rectangle")
+        }
+        Button(L("Passwörter", "Passwords"), systemImage: "key") { closeMobileSettings { showsPasswords = true } }
+        PasskeyAccessSection()
+        Button(L("Synchronisierung", "Sync"), systemImage: "arrow.triangle.2.circlepath") { closeMobileSettings { showsSync = true } }
         Section {
             Toggle(isOn: Bindable(session).darkPages) {
                 Label(L("Seiten abdunkeln", "Darken pages"), systemImage: "moon")
@@ -632,10 +1017,16 @@ struct ContentView: View {
                 Task { await session.blocker.update() }
             }
             .disabled(session.blocker.isUpdating)
-            ShareLink(L("Protokoll teilen", "Share log"), item: Session.logFile)
-            Button(L("Lizenzen", "Licenses"), systemImage: "doc.text") { showsLicenses = true }
+            ShareLink(L("Protokoll teilen", "Share log"), item: session.logFile)
+            Button(L("Lizenzen", "Licenses"), systemImage: "doc.text") { closeMobileSettings { showsLicenses = true } }
+        }
+        Section {
+            Button(L("Browserdaten löschen …", "Clear Browsing Data …"), systemImage: "flame", role: .destructive) {
+                closeMobileSettings { confirmsWipe = true }
+            }
         }
     }
+    #endif
 
     // MARK: Mac: desktop browser layout, tab strip on top, then the toolbar with the address field
 
@@ -648,10 +1039,8 @@ struct ContentView: View {
             if !session.verticalTabs || session.compact { tabStrip }
             HStack(spacing: 2) {
                 // The keyboard shortcuts of these buttons live in the menu bar (RuheApp), as in Chrome.
-                icon(L("Zurück", "Back"), "chevron.backward") { browser.webView.goBack() }
-                    .disabled(!browser.canGoBack)
-                icon(L("Vorwärts", "Forward"), "chevron.forward") { browser.webView.goForward() }
-                    .disabled(!browser.canGoForward)
+                historyButton(backward: true)
+                historyButton(backward: false)
                 if browser.isLoading {
                     icon(L("Laden abbrechen", "Stop loading"), "xmark") { browser.webView.stopLoading() }
                 } else {
@@ -664,6 +1053,7 @@ struct ContentView: View {
                     icon(L("Bild-in-Bild", "Picture in Picture"), "pip.enter") { browser.toggleFloat() }
                 }
                 icon(L("Lesezeichen und Verlauf", "Bookmarks and history"), "book") { session.showsLibrary = true }
+                icon(L("Downloads", "Downloads"), "arrow.down.circle") { session.showsDownloads = true }
                 extensionsMenu
                 Menu {
                     Section {
@@ -674,23 +1064,34 @@ struct ContentView: View {
                             }
                         }
                     }
-                    appActions
-                    appPreferences
+                    Button(L("Neuer privater Tab", "New private tab"), systemImage: "eye.slash") {
+                        session.newPrivateTab()
+                        editing = true
+                    }
+                    Section {
+                        #if os(macOS)
+                        SettingsLink {
+                            Label(L("Einstellungen …", "Settings …"), systemImage: "gearshape")
+                        }
+                        #endif
+                        Button(L("Passwörter", "Passwords"), systemImage: "key") { showsPasswords = true }
+                        Button(L("Synchronisierung", "Sync"), systemImage: "arrow.triangle.2.circlepath") { showsSync = true }
+                        Button(L("Lizenzen", "Licenses"), systemImage: "doc.text") { showsLicenses = true }
+                        ShareLink(L("Protokoll teilen", "Share log"), item: session.logFile)
+                    }
+                    Section {
+                        Button(L("Alles löschen", "Clear everything"), systemImage: "flame", role: .destructive) { confirmsWipe = true }
+                    }
                 } label: {
                     Label(L("Menü", "Menu"), systemImage: "line.3.horizontal").iconFrame()
                 }
                 .help(L("Menü", "Menu"))
-                Divider()
-                    .frame(height: 18)
-                    .padding(.horizontal, 4)
-                    .accessibilityHidden(true)
-                icon(L("Alles löschen", "Clear everything"), "flame") { confirmsWipe = true }
-                    .tint(.red)
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
-            .background(Color(.systemBackground))
-            if session.showsBookmarksBar, !session.library.bookmarks.isEmpty { bookmarksBar }
+            .background(Color.browserBackground)
+            if session.showsBookmarksBar, !browser.isPrivate,
+               !session.library.bookmarks.isEmpty || !session.library.bookmarkCollection.folders.isEmpty { bookmarksBar }
             ProgressView(value: browser.progress)
                 .progressViewStyle(.linear)
                 .frame(height: 2)
@@ -698,13 +1099,18 @@ struct ContentView: View {
                 .accessibilityHidden(!browser.isLoading)
             Divider()
         }
-        .background(Color(.secondarySystemBackground))
+        .background(Color.browserSecondaryBackground)
     }
 
     private var bookmarksBar: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 2) {
-                ForEach(session.library.bookmarks, id: \.self) { entry in
+                ForEach(session.library.bookmarkFolders(in: []), id: \.self) { name in
+                    BookmarkBarFolder(library: session.library, path: [name]) { browser.open($0) }
+                        .menuStyle(.borderlessButton)
+                        .fixedSize()
+                }
+                ForEach(session.library.bookmarks.filter { $0.folderPath.isEmpty }, id: \.self) { entry in
                     Button { browser.open(entry.url) } label: {
                         Label(entry.title, systemImage: "globe")
                             .labelStyle(.titleAndIcon)
@@ -718,7 +1124,9 @@ struct ContentView: View {
                     .buttonStyle(.plain)
                     .help(entry.url.absoluteString)
                     .contextMenu {
-                        Button(L("In neuem Tab öffnen", "Open in New Tab"), systemImage: "plus.square") { _ = session.openInNewTab(entry.url) }
+                        Button(L("In neuem Tab öffnen", "Open in New Tab"), systemImage: "plus.square") {
+                            session.openInNewTab(entry.url, inBackground: true, from: browser)
+                        }
                         Button(L("Entfernen", "Remove"), systemImage: "trash", role: .destructive) { session.library.removeBookmark(entry) }
                     }
                 }
@@ -726,30 +1134,58 @@ struct ContentView: View {
             .padding(.horizontal, 8)
         }
         .frame(height: 28)
-        .background(Color(.systemBackground))
+        .background(Color.browserBackground)
+    }
+
+    private struct BookmarkBarFolder: View {
+        let library: Library
+        let path: [String]
+        let open: (URL) -> Void
+
+        var body: some View {
+            let folders = library.bookmarkFolders(in: path)
+            let entries = library.bookmarks.filter { $0.folderPath == path }
+            Menu {
+                if folders.isEmpty && entries.isEmpty { Text(L("Leer", "Empty")) }
+                ForEach(folders, id: \.self) { name in
+                    BookmarkBarFolder(library: library, path: path + [name], open: open)
+                }
+                ForEach(entries, id: \.self) { entry in
+                    Button(entry.title) { open(entry.url) }
+                }
+            } label: {
+                Label(path.last ?? "", systemImage: "folder").font(.caption).lineLimit(1)
+            }
+        }
     }
 
     /// The tabs one below the other, readable with many open (Floorp, Zen).
     private var tabColumn: some View {
         VStack(spacing: 0) {
-            ScrollView {
-                LazyVStack(spacing: 2) {
-                    ForEach(session.tabs, id: \.self) { tabChip($0, vertical: true) }
+            ScrollViewReader { column in
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        tabRows(vertical: true)
+                    }
+                    .padding(6)
                 }
-                .padding(6)
+                .onChange(of: ObjectIdentifier(browser), initial: true) { _, front in
+                    withAnimation { column.scrollTo(front) }
+                }
+                #if os(macOS)
+                .onScrollGeometryChange(for: CGPoint.self, of: { $0.contentOffset }) { _, _ in clearHoverPreview() }
+                #endif
             }
             Divider()
-            Button(action: openNewTab) {
-                Label(L("Neuer Tab", "New tab"), systemImage: "plus")
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .contentShape(.rect)
+            HStack {
+                icon(L("Tabs suchen", "Search tabs"), "magnifyingglass") { session.showsTabSearch = true }
+                Spacer()
+                icon(L("Neuer Tab", "New tab"), "plus") { openNewTab() }
             }
-            .buttonStyle(.plain)
-            .foregroundStyle(.secondary)
+            .padding(.horizontal, 6)
         }
         .frame(width: 230)
-        .background(Color(.secondarySystemBackground))
+        .background(Color.browserSecondaryBackground)
         .overlay(alignment: .trailing) { Divider() }
     }
 
@@ -757,8 +1193,8 @@ struct ContentView: View {
         HStack(spacing: 0) {
             ScrollViewReader { strip in
                 ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 2) {
-                        ForEach(session.tabs, id: \.self) { tabChip($0).id(ObjectIdentifier($0)) }
+                    LazyHStack(spacing: 3) {
+                        tabRows()
                     }
                     .padding(.horizontal, 4)
                 }
@@ -766,17 +1202,157 @@ struct ContentView: View {
                 .onChange(of: ObjectIdentifier(browser), initial: true) { _, front in
                     withAnimation { strip.scrollTo(front) }
                 }
+                #if os(macOS)
+                .onScrollGeometryChange(for: CGPoint.self, of: { $0.contentOffset }) { _, _ in clearHoverPreview() }
+                #endif
             }
+            #if os(macOS)
+            .frame(maxWidth: tabStripWidth > 0 ? visibleTabStripWidth : nil)
+            #endif
             icon(L("Neuer Tab", "New tab"), "plus") { openNewTab() }
+            Spacer(minLength: 0)
+            icon(L("Tabs suchen", "Search tabs"), "magnifyingglass") { session.showsTabSearch = true }
         }
+        #if os(macOS)
+        .onGeometryChange(for: Double.self) { $0.size.width } action: { tabStripWidth = $0 }
+        #endif
         .padding(.leading, 4)
         .padding(.top, 4)
-        .frame(height: 44, alignment: .bottom)
+        .frame(height: 40, alignment: .bottom)
     }
 
-    private func tabChip(_ tab: Browser, vertical: Bool = false) -> some View {
+    private var horizontalTabWidth: Double {
+        #if os(macOS)
+        let pinned = visibleStripTabs.count { $0.isPinned }
+        let normal = Double(max(1, visibleStripTabs.count - pinned))
+        return min(228, max(122, (tabStripWidth - 80 - Double(pinned) * 43
+            - Double(session.tabGroups.count) * 103 - 8) / normal - 3))
+        #else
+        return 150
+        #endif
+    }
+
+    #if os(macOS)
+    private struct TabHoverAnchor: PreferenceKey {
+        struct Placement {
+            let bounds: Anchor<CGRect>
+            let vertical: Bool
+        }
+
+        static var defaultValue: Placement? { nil }
+        static func reduce(value: inout Placement?, nextValue: () -> Placement?) {
+            if let next = nextValue() { value = next }
+        }
+    }
+
+    private func canPreview(_ tab: Browser) -> Bool {
+        session.profile.showsTabPreviews && appearsActive && !browser.isPrivate && !tab.isPrivate && !tab.isTemporaryPopup &&
+            !session.isProfileHidden && tab !== browser && tab.session === session && session.tabs.contains { $0 === tab }
+    }
+
+    private func clearHoverPreview() {
+        if let monitor = hoverMouseMonitor {
+            NSEvent.removeMonitor(monitor)
+            hoverMouseMonitor = nil
+        }
+        hoveredTab = nil
+        readyHoverTab = nil
+    }
+
+    private func hoverCard(for tab: Browser, image: BrowserImage?, frame: CGRect) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 3) {
+                TabTitle(title: tab.hoverPreviewTitle)
+                    .font(.callout.weight(.semibold))
+                if let origin = WebsiteOrigin(tab.address) {
+                    Text(verbatim: origin.address)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: .infinity, minHeight: TabHoverPlacement.titleHeight,
+                   maxHeight: TabHoverPlacement.titleHeight, alignment: .leading)
+            if let image, frame.height > TabHoverPlacement.titleHeight {
+                Image(browserImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: frame.width, height: frame.height - TabHoverPlacement.titleHeight, alignment: .top)
+                    .clipped()
+            }
+        }
+        .frame(width: frame.width, height: frame.height, alignment: .topLeading)
+        .background(Color.browserBackground)
+        .clipShape(.rect(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.browserSeparator.opacity(0.7)))
+        .shadow(color: .black.opacity(0.18), radius: 8, y: 3)
+        .position(x: frame.midX, y: frame.midY)
+    }
+
+    private var visibleStripTabs: [Browser] {
+        let collapsed = Set(session.tabGroups.filter(\.collapsed).map(\.id))
+        return session.tabs.filter { tab in tab === browser || tab.groupID.map(collapsed.contains) != true }
+    }
+
+    private var visibleTabStripWidth: Double {
+        let normalWidth = horizontalTabWidth + 3
+        let tabs = visibleStripTabs.reduce(0.0) { $0 + ($1.isPinned ? 43 : normalWidth) }
+        return tabs + Double(session.tabGroups.count) * 103 + 8
+    }
+    #endif
+
+    @ViewBuilder private func tabRows(vertical: Bool = false) -> some View {
+        #if os(macOS)
+        let groups = Dictionary(uniqueKeysWithValues: session.tabGroups.map { ($0.id, $0) })
+        let leaders = Dictionary(session.tabs.compactMap { tab in tab.groupID.map { ($0, tab) } },
+                                 uniquingKeysWith: { first, _ in first })
+        let width = vertical ? 210 : horizontalTabWidth
+        ForEach(session.tabs, id: \.self) { tab in
+            let group = tab.groupID.flatMap { groups[$0] }
+            if let group, leaders[group.id] === tab { groupChip(group, vertical: vertical) }
+            if group?.collapsed != true || tab === browser {
+                tabChip(tab, vertical: vertical, width: width).id(ObjectIdentifier(tab))
+            }
+        }
+        #else
+        ForEach(session.tabs, id: \.self) { tab in tabChip(tab, width: horizontalTabWidth).id(ObjectIdentifier(tab)) }
+        #endif
+    }
+
+    #if os(macOS)
+    private func groupChip(_ group: BrowserTabGroup, vertical: Bool) -> some View {
+        Button { session.toggleGroup(group.id) } label: {
+            HStack(spacing: 5) {
+                Image(systemName: group.collapsed ? "chevron.right" : "chevron.down")
+                TabTitle(title: group.name)
+            }
+            .font(.caption.weight(.semibold))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(Color.accentColor.opacity(0.13), in: .rect(cornerRadius: 6))
+        }
+        .buttonStyle(.plain)
+        .frame(width: vertical ? nil : 100)
+        .help(group.name)
+        .accessibilityValue(group.collapsed ? L("Reduziert", "Collapsed") : L("Erweitert", "Expanded"))
+        .contextMenu {
+            Button(L("Umbenennen …", "Rename …")) { groupName = group.name; renamingGroup = group.id }
+            Button(L("Gruppe auflösen", "Ungroup Tabs")) { session.ungroup(group.id) }
+        }
+    }
+    #endif
+
+    private func tabChip(_ tab: Browser, vertical: Bool = false, width: Double = 210) -> some View {
         let isCurrent = tab === session.current
         let small = tab.isPinned && !vertical
+        #if os(macOS)
+        let tooltip = canPreview(tab) ? "" : tab.label
+        #else
+        let tooltip = tab.label
+        #endif
         return HStack(spacing: 6) {
             if small, tab.isPlaying || tab.isMuted {
                 Button { tab.setMuted(!tab.isMuted) } label: {
@@ -785,17 +1361,21 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.secondary)
-                .help(tab.label)
+                .help(tooltip)
             } else if small {
                 Text(tab.label.prefix(1).uppercased())
                     .font(.callout.weight(.semibold))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
-                    .help(tab.label)
+                    .help(tooltip)
             } else {
-            Image(systemName: tab.isPrivate ? "eye.slash" : tab.address == nil ? "shield.lefthalf.filled" : "globe")
-                .font(.caption)
-                .foregroundStyle(tab.isPrivate ? AnyShapeStyle(.purple) : AnyShapeStyle(.secondary))
+            if !tab.isPrivate, let icon = session.library.icon(for: tab.address) {
+                Image(browserImage: icon).resizable().scaledToFit().frame(width: 15, height: 15)
+            } else {
+                Image(systemName: tab.isPrivate ? "eye.slash" : tab.address == nil ? "shield.lefthalf.filled" : "globe")
+                    .font(.caption)
+                    .foregroundStyle(tab.isPrivate ? AnyShapeStyle(.purple) : AnyShapeStyle(.secondary))
+            }
             if tab.isPlaying || tab.isMuted {
                 Button { tab.setMuted(!tab.isMuted) } label: {
                     Image(systemName: tab.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill").font(.caption)
@@ -804,10 +1384,10 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
                 .help(tab.isMuted ? L("Ton einschalten", "Unmute tab") : L("Tab stummschalten", "Mute tab"))
             }
-            Text(tab.label)
+            TabTitle(title: tab.label)
                 .font(.callout)
-                .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
+                .help(tooltip)
             if !tab.isPinned { Button { session.close(tab) } label: {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
@@ -822,24 +1402,93 @@ struct ContentView: View {
         }
         .padding(.leading, small ? 0 : 12)
         .padding(.trailing, small ? 0 : 6)
-        .frame(width: vertical ? nil : small ? 44 : 210, height: 36)
+        .frame(width: vertical ? nil : small ? 40 : width, height: 33)
         .frame(maxWidth: vertical ? .infinity : nil)
-        .background(isCurrent ? Color(.systemBackground) : .clear,
-                    in: UnevenRoundedRectangle(topLeadingRadius: 9, bottomLeadingRadius: vertical ? 9 : 0,
-                                               bottomTrailingRadius: vertical ? 9 : 0, topTrailingRadius: 9))
+        .background(isCurrent ? Color.browserBackground : .clear, in: .rect(cornerRadius: 8))
+        .overlay(alignment: .bottom) {
+            if isCurrent {
+                Capsule().fill(Color.accentColor).frame(width: 18, height: 2).padding(.bottom, 2)
+            }
+        }
         .contentShape(.rect)
-        .onTapGesture { session.select(tab) }
+        .onTapGesture {
+            #if os(macOS)
+            clearHoverPreview()
+            #endif
+            session.select(tab)
+        }
+        #if os(macOS)
+        .anchorPreference(key: TabHoverAnchor.self, value: .bounds) {
+            readyHoverTab === tab ? TabHoverAnchor.Placement(bounds: $0, vertical: vertical) : nil
+        }
+        .onHover { inside in
+            if inside, canPreview(tab), NSEvent.pressedMouseButtons == 0 {
+                if hoveredTab !== tab { clearHoverPreview() }
+                hoveredTab = tab
+            } else if hoveredTab === tab {
+                clearHoverPreview()
+            }
+        }
+        .onDisappear { if hoveredTab === tab { clearHoverPreview() } }
+        .draggable(tab.dragID.uuidString)
+        .dropDestination(for: String.self) { items, _ in
+            guard items.count == 1, let id = items.first.flatMap(UUID.init(uuidString:)) else { return false }
+            if let draggedTab = session.tabs.first(where: { $0.dragID == id }) {
+                return session.moveTab(draggedTab, toward: tab)
+            }
+            for source in session.profile.openWindows where source !== session {
+                if let draggedTab = source.tabs.first(where: { $0.dragID == id }), source.canMoveToWindow(draggedTab) {
+                    source.move(draggedTab, to: session)
+                    _ = session.moveTab(draggedTab, toward: tab)
+                    return true
+                }
+            }
+            return false
+        }
+        #endif
         .contextMenu {
+            Button(L("Neuer Tab rechts", "New Tab to the Right"), systemImage: "plus") {
+                session.newTab(isPrivate: tab.isPrivate, after: tab)
+                editing = true
+            }
+            if let address = BrowserLink.webURL(tab.address) {
+                Button(L("Adresse kopieren", "Copy Address"), systemImage: "link") {
+                    copyToClipboard(address.absoluteString)
+                }
+            }
+            #if os(macOS)
+            let otherWindows = session.profile.openWindows.filter { $0 !== session }
+            if session.canMoveToWindow(tab), !otherWindows.isEmpty {
+                Menu(L("In anderes Fenster verschieben", "Move to Another Window"), systemImage: "macwindow.on.rectangle") {
+                    ForEach(otherWindows, id: \.self) { window in
+                        Button(window.windowName) { session.move(tab, to: window) }
+                    }
+                }
+            }
+            if session.canGroup(tab) {
+                Menu(L("Tabgruppe", "Tab Group"), systemImage: "square.stack") {
+                    Button(L("Neue Gruppe …", "New Group …")) { groupName = ""; groupingTab = tab }
+                    ForEach(session.tabGroups.filter { $0.id != tab.groupID }) { group in
+                        Button(group.name) { session.assignGroup(group.id, to: [tab]) }
+                    }
+                    if tab.groupID != nil {
+                        Button(L("Aus Gruppe entfernen", "Remove From Group")) { session.assignGroup(nil, to: [tab]) }
+                    }
+                }
+            }
+            #endif
+            Divider()
             Button(L("Neu laden", "Reload"), systemImage: "arrow.clockwise") { tab.reload() }
                 .disabled(tab.address == nil)
             Button(L("Duplizieren", "Duplicate"), systemImage: "plus.square.on.square") {
-                if let url = tab.address { session.select(tab); _ = session.openInNewTab(url) }
+                if let url = tab.address { session.openInNewTab(url, from: tab) }
             }
             .disabled(tab.address == nil)
             Button(tab.isMuted ? L("Ton einschalten", "Unmute Tab") : L("Tab stummschalten", "Mute Tab"),
                    systemImage: tab.isMuted ? "speaker.wave.2" : "speaker.slash") { tab.setMuted(!tab.isMuted) }
             Button(tab.isPinned ? L("Tab loslösen", "Unpin Tab") : L("Tab anpinnen", "Pin Tab"),
                    systemImage: tab.isPinned ? "pin.slash" : "pin") { session.setPinned(tab, !tab.isPinned) }
+            .disabled(!session.canPin(tab))
             if tab !== session.current {
                 Button(L("In geteilter Ansicht öffnen", "Open in Split View"), systemImage: "rectangle.split.2x1") { session.showSplit(with: tab) }
             }
@@ -856,6 +1505,7 @@ struct ContentView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(isCurrent ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction { session.select(tab) }
     }
 
     private func openNewTab() {
@@ -903,19 +1553,35 @@ struct ContentView: View {
 
     private var addressField: some View {
         HStack(spacing: 6) {
-            let insecure = !editing && browser.address?.scheme == "http"
-            Image(systemName: browser.isPrivate ? "eye.slash" : editing || browser.address == nil ? "magnifyingglass" : insecure ? "lock.slash" : "globe")
-                .font(.subheadline)
-                .foregroundStyle(browser.isPrivate ? AnyShapeStyle(.purple) : insecure ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                .frame(width: 20)
-                .accessibilityLabel(L("Nicht sicher", "Not secure"))
-                .accessibilityHidden(!insecure)
-                .help(insecure ? L("Nicht sicher: Die Verbindung zu dieser Seite ist nicht verschlüsselt.", "Not secure: the connection to this site is not encrypted.") : "")
+            let origin = editing ? nil : WebsiteOrigin(browser.address)
+            let insecure = origin?.usesHTTPS == false
+            let symbol = browser.isPrivate ? "eye.slash" : origin == nil ? "magnifyingglass" : insecure ? "lock.slash" : "globe"
+            if origin != nil {
+                Button { siteConnection = browser.siteConnectionDetails() } label: {
+                    Image(systemName: symbol)
+                        .font(.subheadline)
+                        .frame(width: isMac ? 26 : 44, height: isMac ? 32 : 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(browser.isPrivate ? Color.purple : insecure ? Color.orange : Color.secondary)
+                .accessibilityLabel(L("Verbindungsdetails", "Connection Details"))
+                .accessibilityValue(insecure ? L("Nicht sicher", "Not secure") : "")
+                .help(L("Verbindungsdetails", "Connection Details"))
+            } else {
+                Image(systemName: symbol)
+                    .font(.subheadline)
+                    .foregroundStyle(browser.isPrivate ? Color.purple : Color.secondary)
+                    .frame(width: 20)
+                    .accessibilityHidden(true)
+            }
             TextField(L("Adresse oder Suche", "Address or search"), text: $address)
                 .focused($editing)
                 .accessibilityLabel(browser.isPrivate ? L("Privat: Adresse oder Suche", "Private: address or search") : L("Adresse oder Suche", "Address or search"))
+                .browserInputWithoutCapitalization()
+                #if os(iOS)
                 .keyboardType(.webSearch)
-                .textInputAutocapitalization(.never)
+                #endif
                 .autocorrectionDisabled()
                 .submitLabel(.go)
                 .onSubmit { browser.go(address) }
@@ -941,16 +1607,35 @@ struct ContentView: View {
                 }
                 // Like the shield in desktop browsers: what the protection does on this site.
                 if browser.address != nil {
-                    Menu { siteSettings } label: {
+                    #if os(macOS)
+                    Button { showsProtection.toggle() } label: {
                         Label(L("Schutz auf dieser Seite", "Protection on this site"), systemImage: "shield.lefthalf.filled")
                             .labelStyle(.iconOnly)
                             .frame(width: 40, height: 34)
-                            .blockedBadge(browser.blocked)
+                            .blockedBadge(browser.protectionLog.count)
                             .contentShape(.rect)
                     }
-                    .accessibilityValue(L("\(browser.blocked) blockiert", "\(browser.blocked) blocked"))
+                    .accessibilityValue(protectionSummary)
                     .help(L("Schutz auf dieser Seite", "Protection on this site"))
                     .tint(browser.filteringAllowed ? .accentColor : .secondary)
+                    .popover(isPresented: $showsProtection, arrowEdge: .bottom) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(browser.address?.host ?? "").font(.headline).lineLimit(1)
+                            Toggle(L("Werbe- und Trackerschutz", "Ads and Tracker Protection"), isOn: Bindable(browser).filteringAllowed)
+                                .toggleStyle(.switch)
+                            Text(protectionSummary).foregroundStyle(.secondary)
+                            Divider()
+                            Menu(L("Website-Optionen", "Site Options")) { siteSettings }
+                            Button(L("Website-Ausnahmen …", "Website Exceptions …")) {
+                                showsProtection = false
+                                session.settingsPane = .websites
+                                openSettings()
+                            }
+                        }
+                        .padding(16)
+                        .frame(width: 290)
+                    }
+                    #endif
                 }
             } else if browser.isLoading {
                 small(L("Laden abbrechen", "Stop loading"), "xmark") { browser.webView.stopLoading() }
@@ -961,8 +1646,9 @@ struct ContentView: View {
         .padding(.leading, 12)
         .frame(minHeight: isMac ? 34 : 44)
         // Purple marks a private tab, as in other browsers.
-        .background(browser.isPrivate ? AnyShapeStyle(Color.purple.opacity(0.2)) : AnyShapeStyle(Color(.tertiarySystemFill)),
+        .background(browser.isPrivate ? AnyShapeStyle(Color.purple.opacity(0.2)) : AnyShapeStyle(Color.browserControlFill),
                     in: .rect(cornerRadius: isMac ? 17 : 12))
+        .popover(item: $siteConnection, arrowEdge: .bottom) { SiteConnectionView(connection: $0) }
     }
 
     private func noticeRow(_ notice: Notice) -> some View {
@@ -970,7 +1656,11 @@ struct ContentView: View {
             Label(notice.text, systemImage: notice.symbol)
                 .lineLimit(2)
             Spacer()
-            if let action = notice.action {
+            if let failure = notice.failedConnection, let details = browser.failedSiteConnectionDetails(failure) {
+                Button(L("Details", "Details")) { siteConnection = details }
+                    .accessibilityLabel(L("Verbindungsdetails", "Connection Details"))
+                    .fontWeight(.semibold)
+            } else if let action = notice.action {
                 Button(action.title) { action.run() }
                     .fontWeight(.semibold)
             } else if let url = notice.url {
@@ -990,6 +1680,21 @@ struct ContentView: View {
             .help(title)
     }
 
+    private func historyButton(backward: Bool) -> some View {
+        let tab = browser
+        return icon(backward ? L("Zurück", "Back") : L("Vorwärts", "Forward"),
+                    backward ? "chevron.backward" : "chevron.forward") {
+            if backward { tab.webView.goBack() } else { tab.webView.goForward() }
+        }
+        .disabled(backward ? !tab.canGoBack : !tab.canGoForward)
+        .contextMenu {
+            let list = backward ? Array(tab.webView.backForwardList.backList.reversed()) : tab.webView.backForwardList.forwardList
+            ForEach(Array(list.prefix(12)), id: \.self) { item in
+                Button(item.title ?? item.url.host ?? item.url.absoluteString) { tab.webView?.go(to: item) }
+            }
+        }
+    }
+
     private func small(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Label(title, systemImage: symbol)
@@ -1003,7 +1708,7 @@ struct ContentView: View {
 }
 
 private extension View {
-    /// How many requests were stopped on the page in front, as a small red count.
+    /// The count of native browser policy decisions on the current page.
     func blockedBadge(_ count: Int) -> some View {
         overlay(alignment: .topTrailing) {
             if count > 0 {
@@ -1041,7 +1746,7 @@ private struct LicensesView: View {
                     .padding()
             }
             .navigationTitle(L("Lizenzen", "Licenses"))
-            .navigationBarTitleDisplayMode(.inline)
+            .inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button(L("Fertig", "Done")) { dismiss() } }
             }
@@ -1049,8 +1754,22 @@ private struct LicensesView: View {
     }
 }
 
+#if os(macOS)
+private struct WebViewHost: NSViewRepresentable {
+    let webView: WKWebView
+    func makeNSView(context: Context) -> WKWebView { webView }
+    func updateNSView(_ view: WKWebView, context: Context) {}
+}
+#else
+private struct SafariSignInView: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> SFSafariViewController { SFSafariViewController(url: url) }
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+}
+
 private struct WebViewHost: UIViewRepresentable {
     let webView: WKWebView
     func makeUIView(context: Context) -> WKWebView { webView }
     func updateUIView(_ view: WKWebView, context: Context) {}
 }
+#endif

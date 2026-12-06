@@ -10,9 +10,9 @@
         while (node && !(node instanceof HTMLElement)) node = node.parentElement;
         return node === document.body || node === document.documentElement ? null : node;
     };
-    let marked = null, before = '';
+    let marked = null, before = '', priority = '';
     const unmark = () => {
-        if (marked) marked.style.setProperty('outline', before);
+        if (marked) marked.style.setProperty('outline', before, priority);
         marked = null;
     };
     const mark = event => {
@@ -21,6 +21,7 @@
         unmark();
         marked = target;
         before = target.style.getPropertyValue('outline');
+        priority = target.style.getPropertyPriority('outline');
         target.style.setProperty('outline', '3px solid #e5484d', 'important');
     };
     // The id if it is a plain one, else up to five levels of tag.class:nth-of-type(n), up to an id or the body.
@@ -36,20 +37,25 @@
         }
         return parts.join(' > ');
     };
-    const pick = event => {
-        const target = element(event);
-        if (!event.isTrusted || !target) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
+    const cleanup = () => {
         unmark();
         removeEventListener('touchstart', mark, true);
         removeEventListener('pointerover', mark, true);
         removeEventListener('click', pick, true);
         window.__pouPicking = false;
+        delete window.__pouCancelHide;
+    };
+    const pick = event => {
+        const target = element(event);
+        if (!event.isTrusted || !target) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        cleanup();
         target.style.setProperty('display', 'none', 'important');
         try { report.postMessage(selector(target)); } catch (_) {}
     };
     addEventListener('touchstart', mark, { capture: true, passive: true });
     addEventListener('pointerover', mark, true);
     addEventListener('click', pick, true);
+    window.__pouCancelHide = cleanup;
 })();

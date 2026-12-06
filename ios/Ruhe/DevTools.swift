@@ -1,6 +1,8 @@
 import SwiftUI
 import WebKit
 
+enum PageFindDirection { case forward, backward }
+
 /// A page's source text, for the "Seitenquelltext" sheet.
 struct PageSource: Identifiable {
     let id = UUID()
@@ -26,12 +28,25 @@ extension Browser {
 
     func printPage() {
         guard let webView else { return }
+        #if os(macOS)
+        guard let window = webView.window else { return }
+        let operation = webView.printOperation(with: .shared)
+        operation.jobTitle = label
+        operation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
+        #else
         let printer = UIPrintInteractionController.shared
         let info = UIPrintInfo.printInfo()
         info.jobName = label
         printer.printInfo = info
         printer.printFormatter = webView.viewPrintFormatter()
-        printer.present(animated: true)
+        if UIDevice.current.userInterfaceIdiom == .pad {
+            guard webView.window != nil else { return }
+            let center = CGRect(x: webView.bounds.midX, y: webView.bounds.midY, width: 1, height: 1)
+            printer.present(from: center, in: webView, animated: true)
+        } else {
+            printer.present(animated: true)
+        }
+        #endif
     }
 
     /// Saves the page with its pictures and styles as a .webarchive into Downloads (Mac), like Chrome's "Save Page As".
@@ -45,22 +60,27 @@ extension Browser {
             return
         }
         let name = label.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
-        let file = URL.downloadsDirectory.appending(path: name + ".webarchive")
         do {
-            try data.write(to: file, options: .atomic)
-            show(L("Gespeichert in Downloads: ", "Saved to Downloads: ") + file.lastPathComponent, symbol: "checkmark.circle.fill")
+            try savePageArchive(data, title: name)
         } catch {
             show(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
         }
     }
 
-    func find(_ direction: UITextStorageDirection? = nil) {
+    func find(_ direction: PageFindDirection? = nil) {
+        #if os(macOS)
+        guard let direction, !findText.isEmpty else { return findInPage() }
+        let configuration = WKFindConfiguration()
+        configuration.backwards = direction == .backward
+        webView?.find(findText, configuration: configuration) { _ in }
+        #else
         guard let finder = webView?.findInteraction else { return }
         switch direction {
         case .forward: finder.findNext()
         case .backward: finder.findPrevious()
         default: findInPage()
         }
+        #endif
     }
 }
 
@@ -71,10 +91,10 @@ struct SourceView: View {
 
     var body: some View {
         NavigationStack {
-            ReaderPage(html: html, base: source.page, open: { _ in }, findable: true)
+            SourcePage(source: source)
                 .ignoresSafeArea(edges: .bottom)
                 .navigationTitle(source.page.absoluteString)
-                .navigationBarTitleDisplayMode(.inline)
+                .inlineNavigationTitle()
                 .toolbar {
                     ToolbarItem(placement: .confirmationAction) { Button(L("Fertig", "Done")) { dismiss() } }
                     ToolbarItem(placement: .primaryAction) {
@@ -83,8 +103,6 @@ struct SourceView: View {
                 }
         }
     }
-
-    private var html: String { Self.html(for: source.text) }
 
     static func html(for text: String) -> String {
         let lines = text.components(separatedBy: "\n").map {
@@ -105,36 +123,130 @@ struct SourceView: View {
     }
 }
 
+private struct SourcePage: View {
+    let source: PageSource
+    #if os(macOS)
+    @State private var search = ""
+    @State private var searchRequest = 0
+    #endif
+
+    var body: some View {
+        let html = SourceView.html(for: source.text)
+        #if os(macOS)
+        VStack(spacing: 0) {
+            TextField(L("Quelltext durchsuchen", "Find in source"), text: $search)
+                .onSubmit { searchRequest += 1 }
+                .padding(8)
+            ReaderPage(html: html, base: source.page, open: { _ in }, search: search, searchRequest: searchRequest)
+        }
+        #else
+        ReaderPage(html: html, base: source.page, open: { _ in }, findable: true)
+        #endif
+    }
+}
+
 // MARK: Developer tools panel (console, network, element picker)
 
 enum DevPane: String, CaseIterable, Identifiable {
-    case console, network, source
+    case elements, console, network, source, storage
     var id: Self { self }
     var title: String {
         switch self {
+        case .elements: L("Elemente", "Elements")
         case .console: L("Konsole", "Console")
         case .network: L("Netzwerk", "Network")
         case .source: L("Quelltext", "Source")
+        case .storage: L("Speicher", "Storage")
         }
     }
 }
 
-struct DevEntry: Identifiable {
-    let id = UUID()
-    /// log, info, debug, warn, error from the page; input and result for what the user typed.
-    let level: String
-    let text: String
+struct DevStorage: Decodable {
+    let ticket: String
+    let origin: String
+    let local: [String]
+    let session: [String]
+    let databases: [String]
+    let caches: [String]
+    let workers: [String]
+    let cacheAvailable: Bool
+    let workerAvailable: Bool
+    let more: Bool
+    let omitted: Int
 }
 
-struct DevResource: Identifiable {
+private enum WebStorageArea: String, CaseIterable {
+    case local, session
+    var title: String { self == .local ? "Local Storage" : "Session Storage" }
+}
+
+private struct WebStorageItem: Decodable {
+    var value: String?
+    var revision: Int?
+}
+
+private struct WebStorageWrite: Decodable {
+    let status: String
+}
+
+private enum WebStorageResource: String {
+    case cache, worker
+
+    var title: String { self == .cache ? "Cache Storage" : "Service Workers" }
+    var removalTitle: String {
+        self == .cache ? L("Cache löschen", "Delete Cache") : L("Service Worker abmelden", "Unregister Service Worker")
+    }
+
+    func names(in storage: DevStorage) -> [String] { self == .cache ? storage.caches : storage.workers }
+    func isAvailable(in storage: DevStorage) -> Bool { self == .cache ? storage.cacheAvailable : storage.workerAvailable }
+}
+
+private struct WebStorageRemoval {
+    let resource: WebStorageResource
+    let name: String
+    let ticket: String
+    let origin: String
+
+    var label: String {
+        guard !name.isEmpty else { return L("Ohne Namen", "Unnamed") }
+        let visible = name.unicodeScalars.map { scalar in
+            if scalar == "\\" { return "\\\\" }
+            if CharacterSet.controlCharacters.contains(scalar) { return "\\u{\(String(scalar.value, radix: 16))}" }
+            return String(scalar)
+        }.joined()
+        return "„\(visible)“"
+    }
+    var arguments: [String: String] { ["ticket": ticket, "origin": origin, "area": resource.rawValue, "name": name] }
+}
+
+private struct WebStorageSelection: Identifiable {
     let id = UUID()
-    let url: String
-    let type: String
-    let bytes: Int
-    let milliseconds: Int
+    let storage: DevStorage
+    let area: WebStorageArea
+    var key: String? = nil
+    var value: String? = nil
+    var revision: Int? = nil
+
+    func arguments(_ name: String) -> [String: Any] {
+        ["ticket": storage.ticket, "origin": storage.origin, "area": area.rawValue, "name": name]
+    }
 }
 
 extension Browser {
+    func setExternalInspection(_ enabled: Bool) {
+        guard !isPrivate, !isTemporaryPopup, hasCommittedPage else { return }
+        allowsExternalInspection = enabled
+        if enabled {
+            #if os(macOS)
+            let path = L("Safari › Entwickler › Apps und Geräte untersuchen", "Safari › Develop › Inspect Apps and Devices")
+            #else
+            let path = L("Safari auf dem Mac › Entwickler › dein Gerät", "Safari on Mac › Develop › your device")
+            #endif
+            show(L("Web Inspector für diesen Tab verfügbar. ", "Web Inspector is available for this tab. ") + path,
+                 symbol: "ladybug")
+        }
+    }
+
     /// Reports the page's console and uncaught errors to the app. Runs in the page's own world, since that is
     /// where `console` is called; only in tabs whose developer tools were opened.
     static let consoleScript = WKUserScript(source: """
@@ -166,11 +278,6 @@ extension Browser {
         })();
         """, injectionTime: .atDocumentStart, forMainFrameOnly: false)
 
-    func addDevEntry(_ entry: DevEntry) {
-        devLog.append(entry)
-        if devLog.count > 1000 { devLog.removeFirst(devLog.count - 1000) }
-    }
-
     /// From now on (and after every reload) the page's console lines come to the panel.
     func startConsole() {
         guard !capturesConsole, let webView else { return }
@@ -182,17 +289,19 @@ extension Browser {
     /// Runs typed JavaScript in the page itself, like Chrome's console (native, so a page's CSP does not stop it).
     func evaluate(_ code: String) {
         guard let webView else { return }
-        addDevEntry(DevEntry(level: "input", text: code))
-        webView.evaluateJavaScript(code, in: nil, in: .page) { [weak self] result in
+        let generation = devConsole.evaluationGeneration
+        devConsole.append(level: "input", text: code)
+        webView.evaluateJavaScript(code, in: nil, in: .page) { [weak self, weak webView] result in
+            guard let self, let webView, self.webView === webView, self.devConsole.evaluationGeneration == generation else { return }
             switch result {
-            case .success(let value): self?.addDevEntry(DevEntry(level: "result", text: Self.describe(value)))
+            case .success(let value): self.devConsole.append(level: "result", text: Self.describe(value))
             case .failure(let error as NSError):
                 // undefined, functions and DOM nodes cannot cross into the app.
                 if error.domain == WKError.errorDomain, error.code == WKError.javaScriptResultTypeIsUnsupported.rawValue {
-                    self?.addDevEntry(DevEntry(level: "result", text: "undefined"))
+                    self.devConsole.append(level: "result", text: "undefined")
                 } else {
-                    self?.addDevEntry(DevEntry(level: "error",
-                        text: error.userInfo["WKJavaScriptExceptionMessage"] as? String ?? error.localizedDescription))
+                    self.devConsole.append(level: "error",
+                        text: error.userInfo["WKJavaScriptExceptionMessage"] as? String ?? error.localizedDescription)
                 }
             }
         }
@@ -212,55 +321,124 @@ extension Browser {
         }
     }
 
-    /// What the page loaded (main frame's Resource Timing list), slowest stays where the page put it.
-    func resources() async -> [DevResource] {
-        guard let webView else { return [] }
-        let script = """
-            return performance.getEntriesByType('navigation').concat(performance.getEntriesByType('resource')).map(entry =>
-                [entry.name, entry.initiatorType || 'document', entry.transferSize || entry.encodedBodySize || 0, Math.round(entry.duration)]);
-            """
-        let rows = (try? await webView.callAsyncJavaScript(script, contentWorld: .defaultClient)) as? [[Any]] ?? []
-        return rows.compactMap { row in
-            guard row.count == 4, let url = row[0] as? String else { return nil }
-            return DevResource(url: url, type: row[1] as? String ?? "", bytes: (row[2] as? NSNumber)?.intValue ?? 0,
-                               milliseconds: (row[3] as? NSNumber)?.intValue ?? 0)
-        }
+    fileprivate var networkDocument: DevNetworkDocument? {
+        guard session.current === self, !session.isProfileHidden, hasCommittedPage, !isLoading,
+              let webView, !webView.isLoading, let url, url == webView.url, let origin = WebsiteOrigin(url) else { return nil }
+        return DevNetworkDocument(view: ObjectIdentifier(webView), revision: navigationRevision, address: url, origin: origin)
     }
 
-    /// "Element untersuchen": outlines what is under the pointer, takes the next click (it does not reach the page)
-    /// and writes that element's selector, size and HTML into the console.
-    func inspectElement() async {
-        guard let webView else { return }
-        startConsole()
-        addDevEntry(DevEntry(level: "info", text: L("Element anklicken …", "Click an element …")))
-        let script = """
-            return await new Promise(resolve => {
-                let marked = null, before = '';
-                const mark = element => {
-                    if (marked) marked.style.outline = before;
-                    marked = element;
-                    if (element) { before = element.style.outline; element.style.outline = '2px solid #1a73e8'; }
-                };
-                const over = event => mark(event.target);
-                const pick = event => {
-                    event.preventDefault();
-                    event.stopImmediatePropagation();
-                    removeEventListener('pointerover', over, true);
-                    removeEventListener('click', pick, true);
-                    mark(null);
-                    const element = event.target, box = element.getBoundingClientRect();
-                    let path = [];
-                    for (let node = element; node && node.nodeType === 1 && path.length < 6; node = node.parentElement) {
-                        path.unshift(node.localName + (node.id ? '#' + node.id : '') + [...node.classList].slice(0, 3).map(name => '.' + name).join(''));
+    fileprivate func networkSnapshot(for document: DevNetworkDocument) async -> DevNetworkSnapshot? {
+        guard networkDocument == document, let webView else { return nil }
+        let result = try? await webView.callAsyncJavaScript("return JSON.stringify(pouInspector.readPerformance(1000))",
+                                                            in: nil, contentWorld: ElementInspector.world)
+        guard !Task.isCancelled, networkDocument == document, let json = result as? String else { return nil }
+        return DevNetworkSnapshot.read(json, origin: document.origin)
+    }
+
+    fileprivate func storageQuery<Value: Decodable>(_ expression: String, arguments: [String: Any] = [:]) async -> Value? {
+        guard session.current === self, session.devTools == .storage, !session.isProfileHidden, hasCommittedPage, !isLoading,
+              let webView, let origin = WebsiteOrigin(webView.url) else { return nil }
+        if let expected = arguments["origin"] as? String, expected != origin.address { return nil }
+        let revision = navigationRevision
+        let result = try? await webView.callAsyncJavaScript("return JSON.stringify(await \(expression))",
+                                                             arguments: arguments, contentWorld: ElementInspector.world)
+        guard !Task.isCancelled, self.webView === webView, navigationRevision == revision, session.current === self, session.devTools == .storage,
+              !session.isProfileHidden, hasCommittedPage, !isLoading, WebsiteOrigin(webView.url) == origin,
+              let json = result as? String, json.utf8.count <= 3_000_000 else { return nil }
+        let value = try? JSONDecoder().decode(Value.self, from: Data(json.utf8))
+        if let storage = value as? DevStorage, storage.origin != origin.address { return nil }
+        return value
+    }
+
+    func inspectElement() { elementInspector.start(webView) }
+
+}
+
+private struct WebStorageEditor: View {
+    let browser: Browser
+    let selection: WebStorageSelection
+    let saved: () -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var key: String
+    @State private var value: String
+    @State private var busy = false
+    @State private var confirmsDelete = false
+    @State private var error: String?
+    private var oversized: Bool { selection.revision != nil && selection.value == nil }
+
+    init(browser: Browser, selection: WebStorageSelection, saved: @escaping () -> Void) {
+        self.browser = browser
+        self.selection = selection
+        self.saved = saved
+        _key = State(initialValue: selection.key ?? "")
+        _value = State(initialValue: selection.value ?? "")
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Text(selection.storage.origin).font(.caption).textSelection(.enabled)
+                if let key = selection.key {
+                    LabeledContent(L("Schlüssel", "Key")) { Text(key.isEmpty ? L("Leerer Schlüssel", "Empty Key") : key) }
+                } else {
+                    TextField(L("Schlüssel", "Key"), text: $key)
+                        .browserInputWithoutCapitalization().autocorrectionDisabled()
+                }
+                if oversized {
+                    Text(L("Dieser Wert kann im Editor nicht angezeigt werden.", "This value cannot be displayed in the editor."))
+                } else {
+                    TextEditor(text: $value)
+                        .accessibilityLabel(L("Wert", "Value"))
+                        .font(.system(.body, design: .monospaced))
+                        .browserInputWithoutCapitalization().autocorrectionDisabled().privacySensitive()
+                        .frame(minHeight: 140)
+                        .disabled(busy)
+                }
+                if let error { Text(error).foregroundStyle(.secondary) }
+                if selection.key != nil {
+                    Button(L("Eintrag löschen …", "Delete Entry …"), role: .destructive) { confirmsDelete = true }
+                        .disabled(busy)
+                }
+            }
+            .padding()
+            .navigationTitle(selection.area.title)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button(L("Schließen", "Close")) { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    if !oversized {
+                        Button(L("Sichern", "Save")) { submit(value) }
+                            .disabled(busy || key.utf16.count > 1024 || value.utf16.count > 32768)
                     }
-                    resolve(path.join(' > ') + '  ' + Math.round(box.width) + '×' + Math.round(box.height) + '\\n' + element.outerHTML.slice(0, 4000));
-                };
-                addEventListener('pointerover', over, true);
-                addEventListener('click', pick, true);
-            });
-            """
-        if let found = try? await webView.callAsyncJavaScript(script, contentWorld: .defaultClient) as? String {
-            addDevEntry(DevEntry(level: "element", text: found))
+                }
+            }
+            .confirmationDialog(L("Diesen Speichereintrag löschen?", "Delete This Storage Entry?"),
+                                isPresented: $confirmsDelete, titleVisibility: .visible) {
+                Button(L("Löschen", "Delete"), role: .destructive) { submit(nil) }
+            }
+        }
+        #if os(macOS)
+        .frame(minWidth: 420, minHeight: 320)
+        #endif
+    }
+
+    private func submit(_ replacement: String?) {
+        guard !busy else { return }
+        busy = true
+        var args = selection.arguments(selection.key ?? key)
+        args["expected"] = selection.revision.map { $0 as Any } ?? NSNull()
+        args["value"] = replacement.map { $0 as Any } ?? NSNull()
+        Task {
+            let result: WebStorageWrite? = await browser.storageQuery("pouInspector.setStorageItem(ticket, origin, area, name, expected, value)",
+                                                                      arguments: args)
+            busy = false
+            if result?.status == "saved" {
+                saved()
+                dismiss()
+            } else {
+                error = result?.status == "changed"
+                    ? L("Der Schlüssel oder Wert wurde inzwischen geändert. Öffne den Eintrag erneut.", "The key or value changed. Reopen the entry.")
+                    : L("Änderung konnte nicht gespeichert werden.", "The change could not be saved.")
+            }
         }
     }
 }
@@ -270,24 +448,42 @@ struct DevToolsPanel: View {
     let browser: Browser
     @Binding var pane: DevPane?
     @State private var code = ""
-    @State private var resources = [DevResource]()
+    @State private var consoleFilter = DevConsole.Filter.all
+    @State private var networkMeasurements: (document: DevNetworkDocument, snapshot: DevNetworkSnapshot)?
+    @State private var networkLoad = UUID()
+    @State private var storage: DevStorage?
+    @State private var storageSelection: WebStorageSelection?
+    @State private var storageRemoval: WebStorageRemoval?
+    @State private var activeStorageRemoval: UUID?
+    @State private var storageNotice: String?
+    @State private var storageError: String?
+    @State private var storageRead = UUID()
+    @State private var storageLoad = UUID()
+    @State private var storageOffset = 0
     @State private var filter = ""
     @State private var source: PageSource?
 
     var body: some View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
-                Picker(L("Bereich", "Pane"), selection: Binding(get: { pane ?? .console }, set: { pane = $0 })) {
-                    ForEach(DevPane.allCases) { Text($0.title).tag($0) }
+                ViewThatFits(in: .horizontal) {
+                    panePicker.pickerStyle(.segmented).fixedSize()
+                    panePicker.pickerStyle(.menu)
                 }
-                .pickerStyle(.segmented)
-                .fixedSize()
                 Button(L("Element untersuchen", "Inspect element"), systemImage: "cursorarrow.rays") {
-                    pane = .console
-                    Task { await browser.inspectElement() }
+                    pane = .elements
+                    browser.inspectElement()
                 }
                 .labelStyle(.iconOnly)
                 .help(L("Element untersuchen", "Inspect element"))
+                Button(browser.allowsExternalInspection ? L("Web Inspector trennen", "Disconnect Web Inspector")
+                       : L("Web Inspector für diesen Tab freigeben", "Allow Web Inspector for This Tab"),
+                       systemImage: browser.allowsExternalInspection ? "ladybug.fill" : "ladybug") {
+                    browser.setExternalInspection(!browser.allowsExternalInspection)
+                }
+                .labelStyle(.iconOnly)
+                .help(L("Web Inspector", "Web Inspector"))
+                .disabled(browser.isPrivate || browser.isTemporaryPopup || !browser.hasCommittedPage)
                 Spacer()
                 if pane != .source {
                     TextField(L("Filter", "Filter"), text: $filter)
@@ -295,33 +491,89 @@ struct DevToolsPanel: View {
                         .frame(maxWidth: 180)
                 }
                 Button(L("Leeren / neu laden", "Clear / refresh"), systemImage: pane == .console ? "trash" : "arrow.clockwise") {
-                    if pane == .console { browser.devLog = [] } else { Task { await refresh() } }
+                    if pane == .console { browser.devConsole.clear() } else { Task { await refresh() } }
                 }
                 .labelStyle(.iconOnly)
                 Button(L("Schließen", "Close"), systemImage: "xmark") { pane = nil }
                     .labelStyle(.iconOnly)
+                    #if os(iOS)
+                    .keyboardShortcut("i", modifiers: [.command, .option])
+                    #endif
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 4)
             Divider()
             switch pane ?? .console {
+            case .elements: ElementsView(browser: browser, filter: filter)
             case .console: console
             case .network: network
+            case .storage: storagePanel
             case .source:
                 if let source {
-                    ReaderPage(html: SourceView.html(for: source.text), base: source.page, open: { _ in }, findable: true)
+                    SourcePage(source: source)
                 } else {
                     ProgressView().frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
-        .background(Color(.systemBackground))
+        .background(Color.browserBackground)
         .font(.system(.caption, design: .monospaced))
-        .task(id: ObjectIdentifier(browser)) {
-            browser.startConsole()
-            await refresh()
+        .task(id: pane) {
+            if pane == .elements {
+                await browser.elementInspector.loadIfNeeded(browser.webView)
+            } else if pane != .network {
+                if pane == .console { browser.startConsole() }
+                await refresh()
+            }
         }
-        .task(id: pane) { await refresh() }
+        .task(id: pane == .network ? browser.networkDocument : nil) {
+            if pane == .network { await refreshNetwork() }
+        }
+        .onChange(of: pane) { _, value in
+            if value != .elements { browser.elementInspector.leave(browser.webView) }
+            if value != .storage { clearStorage() }
+            if value != .network { networkMeasurements = nil }
+        }
+        .onDisappear { browser.elementInspector.leave(browser.webView) }
+        .onChange(of: browser.navigationRevision) { clearStorage() }
+        .onChange(of: browser.session.isProfileHidden) {
+            clearStorage()
+            if browser.session.isProfileHidden {
+                networkMeasurements = nil
+                browser.elementInspector.leave(browser.webView)
+            } else if pane == .elements {
+                Task { await browser.elementInspector.loadIfNeeded(browser.webView) }
+            }
+            if !browser.session.isProfileHidden, pane == .storage { Task { await refresh() } }
+        }
+        .onChange(of: browser.isLoading) {
+            if browser.isLoading { clearStorage() }
+            else if pane == .storage { Task { await refresh() } }
+        }
+        .onChange(of: browser.hasCommittedPage) { _, committed in
+            if committed && pane != .network { Task { await refresh() } }
+            else { clearStorage() }
+        }
+        .sheet(item: $storageSelection) { selection in
+            WebStorageEditor(browser: browser, selection: selection) { Task { await refresh() } }
+        }
+        .confirmationDialog(L("Website-Daten entfernen?", "Remove Website Data?"), isPresented: Binding(
+            get: { storageRemoval != nil }, set: { if !$0 { storageRemoval = nil } }
+        ), titleVisibility: .visible, presenting: storageRemoval) { removal in
+            Button(removal.resource.removalTitle, role: .destructive) { removeStorageResource(removal) }
+            Button(L("Abbrechen", "Cancel"), role: .cancel) {}
+        } message: { removal in
+            Text("\(removal.origin)\n\(removal.label)")
+        }
+        .alert(storageError ?? "", isPresented: Binding(get: { storageError != nil }, set: { if !$0 { storageError = nil } })) {
+            Button("OK") {}
+        }
+    }
+
+    private var panePicker: some View {
+        Picker(L("Bereich", "Pane"), selection: Binding(get: { pane ?? .console }, set: { pane = $0 })) {
+            ForEach(DevPane.allCases) { Text($0.title).tag($0) }
+        }
     }
 
     private func matches(_ text: String) -> Bool {
@@ -329,11 +581,26 @@ struct DevToolsPanel: View {
     }
 
     private var console: some View {
-        VStack(spacing: 0) {
+        let entries = browser.devConsole.entries(for: consoleFilter).filter { matches($0.text) }
+        return VStack(spacing: 0) {
+            HStack {
+                Picker(L("Meldungsstufe", "Log level"), selection: $consoleFilter) {
+                    ForEach(DevConsole.Filter.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.menu)
+                Spacer()
+                Button(L("Protokoll behalten", "Preserve log"), systemImage: browser.devConsole.preservesLog ? "checkmark.square" : "square") {
+                    browser.devConsole.preservesLog.toggle()
+                }
+                .accessibilityAddTraits(browser.devConsole.preservesLog ? .isSelected : [])
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            Divider()
             ScrollViewReader { list in
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(browser.devLog.filter { matches($0.text) }) { entry in
+                        ForEach(entries) { entry in
                             HStack(alignment: .top, spacing: 6) {
                                 Text(Self.mark(entry.level)).foregroundStyle(.secondary).frame(width: 14)
                                 Text(entry.text).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
@@ -347,7 +614,7 @@ struct DevToolsPanel: View {
                         }
                     }
                 }
-                .onChange(of: browser.devLog.last?.id) { _, last in
+                .onChange(of: entries.last?.id) { _, last in
                     if let last { list.scrollTo(last, anchor: .bottom) }
                 }
             }
@@ -355,7 +622,7 @@ struct DevToolsPanel: View {
             HStack(spacing: 6) {
                 Text("›").foregroundStyle(.blue)
                 TextField(L("JavaScript eingeben", "Type JavaScript"), text: $code)
-                    .textInputAutocapitalization(.never)
+                    .browserInputWithoutCapitalization()
                     .autocorrectionDisabled()
                     .onSubmit {
                         guard !code.isEmpty else { return }
@@ -368,22 +635,48 @@ struct DevToolsPanel: View {
     }
 
     private var network: some View {
-        List {
-            Section(L("Geladen (\(resources.count))", "Loaded (\(resources.count))")) {
-                ForEach(resources.filter { matches($0.url) }) { resource in
-                    HStack {
-                        Text(resource.url).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
-                        Spacer()
-                        Text(resource.type).foregroundStyle(.secondary).frame(width: 90, alignment: .trailing)
-                        Text(resource.bytes > 0 ? resource.bytes.formatted(.byteCount(style: .file)) : "–")
-                            .foregroundStyle(.secondary).frame(width: 70, alignment: .trailing)
-                        Text("\(resource.milliseconds) ms").foregroundStyle(.secondary).frame(width: 70, alignment: .trailing)
-                    }
+        let document = browser.networkDocument
+        let snapshot = networkMeasurements.flatMap { $0.document == document ? $0.snapshot : nil }
+        let resources = snapshot?.resources.filter { matches($0.url) || matches(resourceSummary($0)) } ?? []
+        let protection = browser.hasCommittedPage && browser.session.current === browser && !browser.session.isProfileHidden
+            ? browser.protectionLog : BrowserProtectionLog()
+        let blocked = protection.events.filter { matches(protectionReason($0.reason)) || $0.origin.map(matches) == true }
+        return List {
+            if let snapshot {
+                Section(L("Hauptdokument", "Main document")) {
+                    if let document = snapshot.document { resourceRow(document) }
+                    navigationMetric(L("Erstes Antwortbyte ab Anfrage", "First response byte from request"), snapshot.navigation.firstByte)
+                    navigationMetric(L("Erster sichtbarer Seiteninhalt", "First contentful paint"), snapshot.navigation.firstContentfulPaint)
+                    navigationMetric("DOMContentLoaded", snapshot.navigation.contentReady)
+                    navigationMetric(L("Load-Ereignis abgeschlossen", "Load event completed"), snapshot.navigation.load)
                 }
+                Section(L("Ressourcen nach Dauer (\(resources.count))", "Resources by duration (\(resources.count))")) {
+                    if snapshot.limited {
+                        Text(L("Bis zu 1.000 Ressourcen aus bis zu 2.000 von WebKit verfügbaren Messungen.",
+                               "Up to 1,000 resources from up to 2,000 measurements available in WebKit.")).foregroundStyle(.secondary)
+                    }
+                    if snapshot.bufferFull == true {
+                        Text(L("Der WebKit-Messpuffer war voll. Weitere Abrufe können fehlen.",
+                               "WebKit’s timing buffer filled up. Some requests may be missing.")).foregroundStyle(.secondary)
+                    }
+                    ForEach(resources) { resourceRow($0) }
+                }
+            } else {
+                Text(L("Keine Messwerte für dieses Dokument verfügbar.", "No measurements available for this document."))
+                    .foregroundStyle(.secondary)
             }
-            Section(L("Blockiert (\(browser.blockedURLs.count))", "Blocked (\(browser.blockedURLs.count))")) {
-                ForEach(Array(browser.blockedURLs.filter(matches).enumerated()), id: \.offset) { _, url in
-                    Text(url).lineLimit(1).truncationMode(.middle).foregroundStyle(.red).textSelection(.enabled)
+            Section(L("Von PouBrowser blockiert (\(blocked.count))", "Blocked by PouBrowser (\(blocked.count))")) {
+                if protection.count > protection.events.count {
+                    let limit = BrowserProtectionLog.eventLimit
+                    Text(L("Die Liste enthält die ersten \(limit) Blockierungen.", "The list shows the first \(limit) blocks."))
+                        .foregroundStyle(.secondary)
+                }
+                Text(L("WebKit-Filterlisten melden keine einzelnen blockierten Ressourcen.",
+                       "WebKit filter lists do not report individual blocked resources.")).foregroundStyle(.secondary)
+                ForEach(Array(blocked.enumerated()), id: \.offset) { _, event in
+                    LabeledContent(protectionReason(event.reason)) {
+                        if let origin = event.origin { Text(origin).textSelection(.enabled) }
+                    }
                 }
             }
         }
@@ -391,10 +684,202 @@ struct DevToolsPanel: View {
         .environment(\.defaultMinListRowHeight, 22)
     }
 
+    private func protectionReason(_ reason: BrowserProtectionLog.Event.Reason) -> String {
+        switch reason {
+        case .blockedSite: L("Gesperrte Website", "Blocked site")
+        case .externalApp: L("Weiterleitung an externe App", "External app redirect")
+        case .redirect: L("Erzwungene Weiterleitung", "Forced redirect")
+        case .calendar: L("Kalender-Datei", "Calendar file")
+        case .popup: L("Popup", "Pop-up")
+        }
+    }
+
+    private func navigationMetric(_ label: String, _ time: Int?) -> some View {
+        LabeledContent(label, value: time.map { "\($0) ms" } ?? "–")
+    }
+
+    private func resourceSummary(_ resource: DevResource) -> String {
+        [
+            resource.initiator.isEmpty ? nil : resource.initiator,
+            resource.status.map { "HTTP \($0)" },
+            resource.bytes.map { $0.formatted(.byteCount(style: .file)) },
+            resource.protocolName.isEmpty ? nil : resource.protocolName,
+            "Start +\(resource.start) ms",
+            L("Dauer \(resource.duration) ms", "Duration \(resource.duration) ms"),
+            resource.receive.map { L("Antworttransfer \($0) ms", "Response transfer \($0) ms") },
+        ].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    private func resourceRow(_ resource: DevResource) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(resource.url).lineLimit(1).truncationMode(.middle).textSelection(.enabled)
+            Text(resourceSummary(resource))
+                .foregroundStyle((resource.status ?? 0) >= 400 ? Color.red : Color.secondary)
+        }
+    }
+
+    private func refreshNetwork() async {
+        let load = UUID()
+        networkLoad = load
+        guard pane == .network, let document = browser.networkDocument else {
+            networkMeasurements = nil
+            return
+        }
+        let snapshot = await browser.networkSnapshot(for: document)
+        guard !Task.isCancelled, pane == .network, networkLoad == load, browser.networkDocument == document else { return }
+        networkMeasurements = snapshot.map { (document, $0) }
+    }
+
+    private var storagePanel: some View {
+        List {
+            if let storage {
+                Text(storage.origin).foregroundStyle(.secondary).textSelection(.enabled)
+                if let storageNotice { Text(storageNotice).foregroundStyle(.secondary) }
+                webStorageRows(.local, names: storage.local, storage: storage)
+                webStorageRows(.session, names: storage.session, storage: storage)
+                if storage.omitted > 0 {
+                    Text(L("\(storage.omitted) Einträge können nicht angezeigt werden.", "\(storage.omitted) entries cannot be displayed."))
+                        .foregroundStyle(.secondary)
+                }
+                if storageOffset > 0 || storage.more {
+                    HStack {
+                        Button(L("Vorherige Einträge", "Previous Entries")) { moveStoragePage(by: -100) }
+                            .disabled(storageOffset == 0)
+                        Spacer()
+                        Button(L("Weitere Einträge", "More Entries")) { moveStoragePage(by: 100) }
+                            .disabled(!storage.more)
+                    }
+                    .buttonStyle(.borderless)
+                }
+                storageRows("IndexedDB", storage.databases)
+                storageResourceRows(.cache, storage: storage)
+                storageResourceRows(.worker, storage: storage)
+            } else {
+                Text(L("Speicher für dieses Dokument nicht verfügbar.", "Storage is unavailable for this document."))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .listStyle(.plain)
+        .disabled(activeStorageRemoval != nil)
+    }
+
+    private func webStorageRows(_ area: WebStorageArea, names: [String], storage: DevStorage) -> some View {
+        Section(area.title) {
+            Button(L("Eintrag hinzufügen …", "Add Entry …"), systemImage: "plus") {
+                storageRead = UUID()
+                storageSelection = WebStorageSelection(storage: storage, area: area)
+            }
+            ForEach(Array(names.filter(matches).enumerated()), id: \.offset) { _, name in
+                Button {
+                    let read = UUID()
+                    storageRead = read
+                    var selection = WebStorageSelection(storage: storage, area: area, key: name)
+                    Task {
+                        let item: WebStorageItem? = await browser.storageQuery("pouInspector.storageItem(ticket, origin, area, name)",
+                                                                           arguments: selection.arguments(name))
+                        guard storageRead == read, self.storage?.ticket == storage.ticket, pane == .storage else { return }
+                        if let item, let revision = item.revision {
+                            selection.value = item.value
+                            selection.revision = revision
+                            storageSelection = selection
+                        } else {
+                            storageError = L("Eintrag nicht mehr verfügbar.", "This entry is no longer available.")
+                        }
+                    }
+                } label: {
+                    Text(name.isEmpty ? L("Leerer Schlüssel", "Empty Key") : name).lineLimit(1)
+                }
+            }
+        }
+    }
+
+    private func clearStorage() {
+        storageRead = UUID()
+        storageLoad = UUID()
+        storageSelection = nil
+        storageRemoval = nil
+        activeStorageRemoval = nil
+        storageNotice = nil
+        storageError = nil
+        storage = nil
+        storageOffset = 0
+    }
+
+    private func moveStoragePage(by step: Int) {
+        guard activeStorageRemoval == nil else { return }
+        storageRead = UUID()
+        storageLoad = UUID()
+        storage = nil
+        storageRemoval = nil
+        storageNotice = nil
+        storageOffset += step
+        Task { await refresh() }
+    }
+
+    private func storageRows(_ title: String, _ rows: [String]) -> some View {
+        Section(title) {
+            ForEach(Array(rows.filter(matches).enumerated()), id: \.offset) { _, name in
+                Text(name).textSelection(.enabled)
+            }
+        }
+    }
+
+    private func storageResourceRows(_ resource: WebStorageResource, storage: DevStorage) -> some View {
+        Section(resource.title) {
+            if !resource.isAvailable(in: storage) {
+                Text(L("Für dieses Dokument nicht verfügbar.", "Unavailable for this document.")).foregroundStyle(.secondary)
+            }
+            ForEach(Array(resource.names(in: storage).filter(matches).enumerated()), id: \.offset) { _, name in
+                let removal = WebStorageRemoval(resource: resource, name: name, ticket: storage.ticket, origin: storage.origin)
+                Button {
+                    storageRemoval = removal
+                } label: {
+                    Label(removal.label, systemImage: resource == .cache ? "trash" : "xmark.circle")
+                        .lineLimit(1)
+                }
+                .accessibilityHint(resource.removalTitle)
+            }
+        }
+    }
+
+    private func removeStorageResource(_ removal: WebStorageRemoval) {
+        guard activeStorageRemoval == nil, pane == .storage, let storage,
+              storage.ticket == removal.ticket, storage.origin == removal.origin,
+              removal.resource.names(in: storage).contains(removal.name) else { return }
+        storageNotice = nil
+        let revision = browser.navigationRevision
+        let operation = UUID()
+        activeStorageRemoval = operation
+        Task {
+            guard activeStorageRemoval == operation else { return }
+            let result: WebStorageWrite? = await browser.storageQuery(
+                "pouInspector.removeStorageResource(ticket, origin, area, name)", arguments: removal.arguments)
+            guard activeStorageRemoval == operation else { return }
+            activeStorageRemoval = nil
+            guard pane == .storage, browser.navigationRevision == revision, self.storage?.ticket == removal.ticket else { return }
+            switch result?.status {
+            case "removed":
+                storageNotice = removal.resource == .cache ? L("Cache gelöscht.", "Cache deleted.")
+                    : L("Abmeldung angefordert.", "Unregistration requested.")
+            case "missing": storageNotice = L("Eintrag nicht mehr verfügbar.", "This entry is no longer available.")
+            default: storageError = L("Eintrag konnte nicht entfernt werden.", "The entry could not be removed.")
+            }
+            await refresh()
+        }
+    }
+
     private func refresh() async {
         switch pane ?? .console {
-        case .network: resources = await browser.resources()
+        case .elements: await browser.elementInspector.refresh(browser.webView)
+        case .network: await refreshNetwork()
         case .source: source = await browser.pageSource()
+        case .storage:
+            guard activeStorageRemoval == nil else { return }
+            let load = UUID()
+            storageLoad = load
+            let offset = storageOffset
+            let value: DevStorage? = await browser.storageQuery("pouInspector.readStorage(offset)", arguments: ["offset": offset])
+            if !Task.isCancelled, pane == .storage, storageLoad == load, storageOffset == offset { storage = value }
         case .console: break
         }
     }

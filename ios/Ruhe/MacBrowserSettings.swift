@@ -1,0 +1,159 @@
+#if os(macOS)
+import AppKit
+import SwiftUI
+
+struct MacBrowserSettings: View {
+    enum Pane { case general, privacy, websites, extensions }
+
+    @Bindable var session: Session
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var search = ""
+    @State private var isDefaultBrowser = false
+    @State private var changingDefaultBrowser = false
+    @State private var defaultBrowserError: String?
+
+    private let webSchemes = ["https", "http"]
+
+    private var destinations: [(String, Pane)] {
+        [
+            (L("Standardbrowser, Startseite, Startadresse, Suchmaschine, Tabs in der Seitenleiste, Tab-Vorschauen, Symbolleiste automatisch ausblenden, Lesezeichenleiste anzeigen, Schnellzugriffe auf der Startseite anzeigen, Websites abdunkeln, YouTube-Videos automatisch starten, Bild-in-Bild",
+               "Default browser, Start page, Startup address, Search engine, Tabs in the sidebar, Tab previews, Automatically hide the toolbar, Show the bookmarks bar, Show shortcuts on the start page, Darken websites, Start YouTube videos automatically, Picture in Picture"), .general),
+            (L("Datenschutz, Nur HTTPS, Cookie-Banner ablehnen, Filterlisten aktualisieren, Passkeys",
+               "Privacy, HTTPS only, Reject cookie banners, Update filter lists, Passkeys"), .privacy),
+            (L("Websites, Website-Berechtigungen, Popups, JavaScript, Ausnahmen und Sperrliste",
+               "Websites, site permissions, popups, JavaScript, exceptions and block list"), .websites),
+            (L("Erweiterungen, Import, Berechtigungen", "Extensions, import, permissions"), .extensions),
+        ]
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            TextField(L("Einstellungen suchen", "Search Settings"), text: $search)
+                .textFieldStyle(.roundedBorder)
+                .padding(12)
+            if search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                panes
+            } else {
+                let results = destinations.filter { $0.0.localizedStandardContains(search.trimmingCharacters(in: .whitespacesAndNewlines)) }
+                if results.isEmpty {
+                    ContentUnavailableView.search(text: search)
+                } else {
+                    List(results, id: \.1) { title, pane in
+                        Button(title) {
+                            session.settingsPane = pane
+                            search = ""
+                        }
+                    }
+                }
+            }
+        }
+        .frame(width: 620, height: 515)
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            if phase == .active { refreshDefaultBrowser() }
+        }
+    }
+
+    private var panes: some View {
+        TabView(selection: $session.settingsPane) {
+            Tab(L("Allgemein", "General"), systemImage: "gearshape", value: .general) { general }
+            Tab(L("Datenschutz", "Privacy"), systemImage: "hand.raised", value: .privacy) { privacy }
+            Tab(L("Websites", "Websites"), systemImage: "globe", value: .websites) {
+                SiteListsView(session: session, inSettings: true)
+            }
+            Tab(L("Erweiterungen", "Extensions"), systemImage: "puzzlepiece.extension", value: .extensions) { ExtensionManagementView(session: session) }
+        }
+    }
+
+    private var general: some View {
+        Form {
+            Section(L("Standardbrowser", "Default Browser")) {
+                if isDefaultBrowser {
+                    Label(L("PouBrowser ist dein Standardbrowser", "PouBrowser is your default browser"), systemImage: "checkmark.circle")
+                } else {
+                    Button(L("Als Standardbrowser festlegen …", "Set as Default Browser …")) {
+                        changingDefaultBrowser = true
+                        Task { await makeDefaultBrowser() }
+                    }
+                    .disabled(changingDefaultBrowser)
+                }
+                if let defaultBrowserError {
+                    Text(defaultBrowserError).foregroundStyle(.secondary)
+                }
+            }
+            Section(L("Beim Start", "On Startup")) {
+                Picker(L("PouBrowser öffnen mit", "Open PouBrowser with"), selection: $session.startupMode) {
+                    Text(L("Vorherigen Tabs", "Previous tabs")).tag(Session.StartupMode.previous)
+                    Text(L("Der Startseite", "The start page")).tag(Session.StartupMode.startPage)
+                    Text(L("Einer Website", "A website")).tag(Session.StartupMode.address)
+                }
+                if session.startupMode == .address {
+                    TextField(L("Startadresse", "Startup Address"), text: $session.startupAddress, prompt: Text("https://example.com"))
+                    if !session.startupAddress.isEmpty, BrowserLink.address(session.startupAddress) == nil {
+                        Text(L("Gib eine gültige Webadresse ein.", "Enter a valid web address.")).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            Section(L("Suche", "Search")) {
+                SearchEngineSettings(profile: session.profile)
+                    .id(ObjectIdentifier(session.profile))
+            }
+            Section(L("Darstellung", "Appearance")) {
+                Toggle(L("Tabs in der Seitenleiste", "Tabs in the sidebar"), isOn: $session.verticalTabs)
+                Toggle(L("Tab-Vorschauen beim Überfahren", "Preview tabs on hover"), isOn: Bindable(session.profile).showsTabPreviews)
+                Toggle(L("Symbolleiste automatisch ausblenden", "Automatically hide the toolbar"), isOn: $session.compact)
+                Toggle(L("Lesezeichenleiste anzeigen", "Show the bookmarks bar"), isOn: $session.showsBookmarksBar)
+                Toggle(L("Schnellzugriffe auf der Startseite anzeigen", "Show shortcuts on the start page"),
+                       isOn: Bindable(session.library).showsStartPageShortcuts)
+                Toggle(L("Websites abdunkeln", "Darken websites"), isOn: $session.darkPages)
+            }
+            Section(L("Wiedergabe", "Playback")) {
+                Toggle(L("YouTube-Videos automatisch starten", "Start YouTube videos automatically"), isOn: $session.youtubeAutoplay)
+                Toggle(L("Bild-in-Bild in PouBrowser anbieten", "Offer Picture in Picture in PouBrowser"), isOn: $session.floatsVideo)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func handles(_ scheme: String) -> Bool {
+        guard let link = URL(string: "\(scheme)://example.com"),
+              let application = NSWorkspace.shared.urlForApplication(toOpen: link) else { return false }
+        return application.resolvingSymlinksInPath() == Bundle.main.bundleURL.resolvingSymlinksInPath()
+    }
+
+    private func refreshDefaultBrowser() {
+        isDefaultBrowser = webSchemes.allSatisfy(handles)
+        if isDefaultBrowser { defaultBrowserError = nil }
+    }
+
+    private func makeDefaultBrowser() async {
+        defer { changingDefaultBrowser = false; refreshDefaultBrowser() }
+        defaultBrowserError = nil
+        do {
+            for scheme in webSchemes where !handles(scheme) {
+                try await NSWorkspace.shared.setDefaultApplication(at: Bundle.main.bundleURL, toOpenURLsWithScheme: scheme)
+            }
+        } catch {
+            defaultBrowserError = error.localizedDescription
+        }
+    }
+
+    private var privacy: some View {
+        Form {
+            Section(L("Website-Schutz", "Website protection")) {
+                Toggle(L("Nur HTTPS", "HTTPS only"), isOn: $session.httpsOnly)
+                Toggle(L("Cookie-Banner ablehnen", "Reject cookie banners"), isOn: $session.rejectsCookies)
+                Button(L("Website-Ausnahmen bearbeiten …", "Manage website exceptions …")) { session.settingsPane = .websites }
+            }
+            PasskeyAccessSection()
+            Section(L("Filterlisten", "Filter Lists")) {
+                Text(session.blocker.status).foregroundStyle(.secondary)
+                Button(L("Filterlisten aktualisieren", "Update Filter Lists")) { Task { await session.blocker.update() } }
+                    .disabled(session.blocker.isUpdating)
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+
+}
+#endif

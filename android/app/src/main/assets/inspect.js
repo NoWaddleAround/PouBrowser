@@ -20,16 +20,21 @@
         Object.assign(box.style, { left: rect.left + 'px', top: rect.top + 'px', width: rect.width + 'px', height: rect.height + 'px' });
         if (!box.isConnected) document.documentElement.appendChild(box);
     };
-    const pick = event => {
-        const target = element(event);
-        if (!event.isTrusted || !target) return;
-        event.preventDefault();
-        event.stopImmediatePropagation();
+    const cleanup = () => {
+        clearTimeout(timeout);
         box.remove();
         removeEventListener('touchstart', mark, true);
         removeEventListener('pointerover', mark, true);
         removeEventListener('click', pick, true);
         window.__pouPicking = false;
+        delete window.__pouCancelInspect;
+    };
+    const pick = event => {
+        const target = element(event);
+        if (!event.isTrusted || !target) return;
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        cleanup();
         const path = [];
         for (let node = target; node && node.nodeType === 1 && path.length < 6; node = node.parentElement) {
             path.unshift(node.localName + (node.id ? '#' + node.id : '') + [...node.classList].slice(0, 3).map(name => '.' + name).join(''));
@@ -43,4 +48,6 @@
     addEventListener('touchstart', mark, { capture: true, passive: true });
     addEventListener('pointerover', mark, true);
     addEventListener('click', pick, true);
+    const timeout = setTimeout(cleanup, 15000);
+    window.__pouCancelInspect = cleanup;
 })();
