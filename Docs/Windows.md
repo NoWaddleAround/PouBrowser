@@ -1,8 +1,8 @@
 # PouBrowser für Windows – Anleitung
 
-## Aktueller Entwicklungsbuild
+## Entwicklungsbuild mit mehreren Browserprofilen
 
-Das Projekt `windows/PouBrowser/PouBrowser.csproj` enthält den ersten Windows-Stand. Es nutzt WinUI 3, das Windows App SDK 2.7 und die WebView2-Runtime. Für den lokalen Build werden Windows 11, das .NET 10 SDK und die WinUI-Entwicklungstools benötigt. Der Entwicklungsbuild wird ohne MSIX erstellt. Installiere zum Starten die passende Windows App Runtime und die WebView2 Evergreen Runtime, falls sie auf dem Rechner fehlen.
+Das Projekt `windows/PouBrowser.Profiles/PouBrowser.csproj` enthält den Entwicklungsbuild mit mehreren Fenstern und benannten Profilen. Der bestehende Windows-Build mit Werbeblocker, Erweiterungen und Bild-in-Bild liegt unter `windows/PouBrowser/`. Beide Projekte und ihre Startbefehle stehen in [windows/README.md](../windows/README.md). Es nutzt WinUI 3, das Windows App SDK 2.7 und die WebView2-Runtime. Für den lokalen Build werden Windows 11, das .NET 10 SDK und die WinUI-Entwicklungstools benötigt. Der Entwicklungsbuild wird ohne MSIX erstellt. Installiere zum Starten die passende Windows App Runtime und die WebView2 Evergreen Runtime, falls sie auf dem Rechner fehlen.
 
 ```powershell
 dotnet run --project .\windows\BrowserAddressTests\BrowserAddressTests.csproj
@@ -10,8 +10,8 @@ dotnet run --project .\windows\BrowserProfilesTests\BrowserProfilesTests.csproj
 dotnet run --project .\windows\BrowserBookmarksTests\BrowserBookmarksTests.csproj
 dotnet run --project .\windows\BrowserHistoryTests\BrowserHistoryTests.csproj
 dotnet run --project .\windows\BrowserSessionTests\BrowserSessionTests.csproj
-dotnet build .\windows\PouBrowser\PouBrowser.csproj -c Debug -p:Platform=x64 -r win-x64
-dotnet run --project .\windows\PouBrowser\PouBrowser.csproj -c Debug -p:Platform=x64 -r win-x64 --no-build
+dotnet build .\windows\PouBrowser.Profiles\PouBrowser.csproj -c Debug -p:Platform=x64 -r win-x64
+dotnet run --project .\windows\PouBrowser.Profiles\PouBrowser.csproj -c Debug -p:Platform=x64 -r win-x64 --no-build
 ```
 
 Adress-, Profilkatalog-, Lesezeichen-, Verlaufs- und Sitzungstests laufen mit dem .NET 10 SDK auch auf macOS und Linux. Auf Windows ARM64 für die App `-p:Platform=ARM64 -r win-arm64` verwenden. Die Testläufe, der Build und die folgenden Bedienprüfungen stehen noch aus.
@@ -50,7 +50,7 @@ Adress-, Profilkatalog-, Lesezeichen-, Verlaufs- und Sitzungstests laufen mit de
 
 23. Füge in **Work** über **Search engine… → Manage… → Add…** einen Anbieter mit `https://example.test/search?lang=de&q=%s` und dem Kürzel `wiki` hinzu. Prüfe die Zielvorschau und die einmalige Suche mit `@wiki Straße & a/b`. Wähle den Anbieter anschließend als Standard. Prüfe einen zweiten Tab, ein zweites Fenster, den Neustart und das Profil **Personal**. Bearbeite die Adresse zu `https://example.test/search/%s` und prüfe kodierte Schrägstriche sowie die Ablehnung von `@wiki ..`. HTTP, Platzhalter im Host und doppelte Namen oder Kürzel müssen abgelehnt werden. Entferne den aktiven eigenen Anbieter und prüfe DuckDuckGo als neuen Standard. Die Verwaltung ist in privaten Fenstern ausgeblendet.
 
-24. Starte den Entwicklungsbuild mit `dotnet run --project .\windows\PouBrowser\PouBrowser.csproj -c Debug -p:Platform=x64 -r win-x64 -- --open-url "https://example.org/?a=1&b=2#section"`. Der Link soll im regulären Standardprofil mit beiden Parametern und Sprungmarke im ausgewählten Tab erscheinen. Die gespeicherten Tabs sollen in ihrer bisherigen Reihenfolge davor stehen. Starte denselben Befehl erneut, während PouBrowser läuft. Der Link soll genau einmal in einem vorhandenen regulären Fenster des Standardprofils erscheinen. Der Prozess des zweiten Starts soll sich beenden. Wiederhole bei minimiertem Browser und während eine andere App im Vordergrund ist. Ist nur ein privates oder ein anderes Profilfenster offen, soll PouBrowser ein reguläres Fenster des Standardprofils öffnen. Prüfe einen HTTP-Link, einen Start ohne Argumente, einen Link mit Zugangsdaten, ein Fremdprotokoll, zusätzliche Argumente und einen Link unmittelbar beim Schließen des letzten Fensters. Bei ungültiger Aktivierung darf keine Suchanfrage entstehen. Die Weiterleitung nutzt die aktuelle Windows-Desktopsitzung und dieselbe Berechtigungsstufe.
+24. Starte den Entwicklungsbuild mit `dotnet run --project .\windows\PouBrowser.Profiles\PouBrowser.csproj -c Debug -p:Platform=x64 -r win-x64 -- --open-url "https://example.org/?a=1&b=2#section"`. Der Link soll im regulären Standardprofil mit beiden Parametern und Sprungmarke im ausgewählten Tab erscheinen. Die gespeicherten Tabs sollen in ihrer bisherigen Reihenfolge davor stehen. Starte denselben Befehl erneut, während PouBrowser läuft. Der Link soll genau einmal in einem vorhandenen regulären Fenster des Standardprofils erscheinen. Der Prozess des zweiten Starts soll sich beenden. Wiederhole bei minimiertem Browser und während eine andere App im Vordergrund ist. Ist nur ein privates oder ein anderes Profilfenster offen, soll PouBrowser ein reguläres Fenster des Standardprofils öffnen. Prüfe einen HTTP-Link, einen Start ohne Argumente, einen Link mit Zugangsdaten, ein Fremdprotokoll, zusätzliche Argumente und einen Link unmittelbar beim Schließen des letzten Fensters. Bei ungültiger Aktivierung darf keine Suchanfrage entstehen. Die Weiterleitung nutzt die aktuelle Windows-Desktopsitzung und dieselbe Berechtigungsstufe.
 
 25. Öffne `http://localhost:8765/tab-audio.html` in zwei Tabs. Wähle unterschiedliche Töne und starte beide. Beide Tabs sollen ein Lautsprechersymbol anzeigen. Öffne auf dem Hintergrundtab das Kontextmenü und wähle **Mute tab**. Der andere Ton muss hörbar bleiben. Im stummgeschalteten Tab soll die Wiedergabezeit weiterlaufen und das Symbol auf stumm wechseln. Wähle **Unmute tab** über die Kontextmenütaste am fokussierten Tab und prüfe den Ton. Prüfe auch das Stoppen der Testtöne, Navigation im stummgeschalteten Tab, Schließen und erneutes Öffnen sowie ein privates Fenster. Ein neu erstellter Tab startet ohne Stummschaltung. [WebView2-Audiostatus](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/winrt/microsoft_web_webview2_core/corewebview2?view=webview2-winrt-1.0.4022.49#ismuted)
 
@@ -102,7 +102,7 @@ Stand: 28.11.2026. Diese Anleitung beschreibt, wie eine Windows-Version von PouB
 |---|---|---|
 | iPhone, iPad, Mac | `ios/` (Xcode-Projekt `Ruhe.xcodeproj`, Code in `ios/Ruhe/`) | Swift, SwiftUI, WKWebView |
 | Android | `android/` (Gradle, Code in `android/app/src/main/java/com/nowaddlearound/poubrowser/`) | Kotlin, Android WebView |
-| Windows | `windows/PouBrowser/` | C#, WinUI 3, WebView2 |
+| Windows | `windows/PouBrowser/`, `windows/PouBrowser.Profiles/` | C#, WinUI 3, WebView2 |
 | Gemeinsame Seiten-Skripte | `ios/Ruhe/Resources/` (Android lädt diesen Ordner mit) | JavaScript |
 | Hilfsskripte | `Scripts/` | Python, Swift, Shell |
 

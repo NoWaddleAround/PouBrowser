@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The rules of the app without its window: run with `dotnet run` (xUnit v3 builds a test executable). -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>PouBrowser</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="xunit.v3" Version="4.0.3" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="..\PouBrowser\BrowserPolicy.cs;..\PouBrowser\FilterEngine.cs;..\PouBrowser\PublicSuffix.cs;..\PouBrowser\Library.cs;..\PouBrowser\Crx.cs" Link="%(Filename)%(Extension)" />
+    <Content Include="..\PouBrowser\Resources\public_suffix_list.dat" Link="Resources\public_suffix_list.dat" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

@@ -5,8 +5,8 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../PouBrowser/BrowserAddress.cs" Link="BrowserAddress.cs" />
-    <Compile Include="../PouBrowser/BrowserSession.cs" Link="BrowserSession.cs" />
-    <Compile Include="../PouBrowser/SharedTabFile.cs" Link="SharedTabFile.cs" />
+    <Compile Include="../PouBrowser.Profiles/BrowserAddress.cs" Link="BrowserAddress.cs" />
+    <Compile Include="../PouBrowser.Profiles/BrowserSession.cs" Link="BrowserSession.cs" />
+    <Compile Include="../PouBrowser.Profiles/SharedTabFile.cs" Link="SharedTabFile.cs" />
   </ItemGroup>
 </Project>

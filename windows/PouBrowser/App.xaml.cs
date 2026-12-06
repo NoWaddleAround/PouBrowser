@@ -1,157 +1,72 @@
-using System;
-using System.Collections.Generic;
-using System.IO;
-using System.Linq;
-using System.Runtime.InteropServices;
-using System.Threading;
-using System.Threading.Tasks;
+using System.Text.Json;
 using Microsoft.UI.Xaml;
-using Microsoft.Web.WebView2.Core;
 using Microsoft.Windows.AppLifecycle;
 
 namespace PouBrowser;
 
 public partial class App : Application
 {
-    private static readonly string DataFolder = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PouBrowser");
-    private readonly HashSet<MainWindow> windows = new();
-    private readonly Dictionary<Guid, BrowserHistory> histories = new();
-    private Task<CoreWebView2Environment>? environment;
-    private readonly CancellationTokenSource launchShutdown = new();
-    private Mutex? launchOwner;
+    /// <summary>Lists, library, settings and the WebView2 profile: %LOCALAPPDATA%\PouBrowser.</summary>
+    /// <remarks>POUBROWSER_DATA points a test run elsewhere, with its own instance, so it leaves the user's browser alone.</remarks>
+    public static readonly string DataFolder = Environment.GetEnvironmentVariable("POUBROWSER_DATA") is { Length: > 0 } test ? test
+        : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PouBrowser");
 
     public App() => InitializeComponent();
 
-    internal BrowserProfiles Profiles { get; } = new(Path.Combine(DataFolder, "Profiles"));
-
-    internal BrowserBookmarks BookmarksFor(BrowserProfile profile) =>
-        new(Path.Combine(DataFolder, "Bookmarks", profile.Id.ToString("N")));
-
-    internal BrowserSession SessionFor(BrowserProfile profile) =>
-        new(Path.Combine(DataFolder, "Sessions", profile.Id.ToString("N") + ".json"));
-
-    internal BrowserSearchSettings SearchFor(BrowserProfile profile) =>
-        new(Path.Combine(DataFolder, "Search", profile.Id.ToString("N") + ".txt"));
-
-    internal BrowserHistory HistoryFor(BrowserProfile profile)
-    {
-        if (!histories.TryGetValue(profile.Id, out var history))
-        {
-            history = new BrowserHistory(Path.Combine(DataFolder, "History", profile.Id.ToString("N") + ".json"));
-            histories.Add(profile.Id, history);
-        }
-        return history;
-    }
-
     protected override async void OnLaunched(LaunchActivatedEventArgs args)
     {
-        var message = new BrowserLaunchMessage(StartupAddress());
-        var name = BrowserLaunchRelay.Name();
-        var owner = new Mutex(initiallyOwned: false, name: "Local\\" + name);
-        var recoveredLaunch = false;
-        if (!BrowserLaunchRelay.TryClaim(owner))
+        // One PouBrowser at a time: two would overwrite each other's tabs, history and settings. A second start
+        // (a link from another app, PouBrowser as the default browser) hands its address to the running one.
+        var main = AppInstance.FindOrRegisterForKey("PouBrowser|" + DataFolder.ToLowerInvariant());
+        if (!main.IsCurrent)
         {
-            if (await BrowserLaunchRelay.TryForwardAsync(name, message) || !BrowserLaunchRelay.TryClaim(owner, 1000))
-            {
-                owner.Dispose();
-                Exit();
-                return;
-            }
-            recoveredLaunch = true;
+            await main.RedirectActivationToAsync(AppInstance.GetCurrent().GetActivatedEventArgs());
+            Exit();
+            return;
         }
-
-        launchOwner = owner;
-        OpenWindow(restoreSession: true, initialAddress: message.Address, recoveredLaunch: recoveredLaunch);
-        var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
-        await BrowserLaunchRelay.ListenAsync(name, (launch, cancellation) =>
+        var window = new MainWindow(Environment.GetCommandLineArgs().Skip(1).FirstOrDefault());
+        main.Activated += (_, e) =>
         {
-            var handled = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!dispatcher.TryEnqueue(() =>
-            {
-                if (cancellation.IsCancellationRequested)
-                {
-                    handled.TrySetResult(false);
-                    return;
-                }
-                try
-                {
-                    foreach (var window in windows)
-                    {
-                        if (!window.IsRegularWindowFor(BrowserProfile.Default) || !window.AcceptLaunch(launch.Address))
-                            continue;
-                        handled.TrySetResult(true);
-                        return;
-                    }
-                    OpenWindow(restoreSession: true, initialAddress: launch.Address);
-                    handled.TrySetResult(true);
-                }
-                catch (Exception error) when (error is COMException or InvalidOperationException)
-                {
-                    handled.TrySetResult(false);
-                }
-            })) handled.TrySetResult(false);
-            return handled.Task.WaitAsync(cancellation);
-        }, launchShutdown.Token);
-    }
-
-    private static Uri? StartupAddress()
-    {
-        var arguments = Environment.GetCommandLineArgs()[1..];
-        if (arguments.Length > 0 && arguments[0] == BrowserAddress.ExternalLaunchOption)
-            return BrowserAddress.ExternalLaunch(arguments);
-
-        try
-        {
-            var activation = AppInstance.GetCurrent().GetActivatedEventArgs();
-            if (activation is { Kind: ExtendedActivationKind.Protocol })
-            {
-                return activation.Data is Windows.ApplicationModel.Activation.IProtocolActivatedEventArgs protocol
-                    ? BrowserAddress.ExternalWebUrl(protocol.Uri?.OriginalString) : null;
-            }
-        }
-        catch (Exception error) when (error is COMException or UriFormatException or ArgumentException)
-        {
-            // Invalid activation data still allows a plain launch.
-        }
-        return null;
-    }
-
-    internal void OpenWindow(BrowserProfile? profile = null, bool isPrivate = false, bool restoreSession = false,
-        Uri? initialAddress = null, bool recoveredLaunch = false)
-    {
-        var target = profile ?? BrowserProfile.Default;
-        var restore = restoreSession && !isPrivate && !windows.Any(window => window.IsRegularWindowFor(target));
-        var window = new MainWindow(this, target, isPrivate, restore, initialAddress, recoveredLaunch);
-        windows.Add(window);
-        window.Closed += (_, _) =>
-        {
-            windows.Remove(window);
-            if (windows.Count != 0) return;
-            launchShutdown.Cancel();
-            launchOwner?.ReleaseMutex();
-            launchOwner?.Dispose();
-            launchOwner = null;
+            var line = e.Data is Windows.ApplicationModel.Activation.ILaunchActivatedEventArgs launch ? launch.Arguments : "";
+            window.DispatcherQueue.TryEnqueue(() => window.Reopened(line));
         };
         window.Activate();
     }
+}
 
-    internal void RefreshStartPages(BrowserProfile profile)
+/// <summary>The switches of the menu and the open tabs, as JSON in the data folder.</summary>
+sealed class Settings
+{
+    public int Engine { get; set; }
+    public bool DarkPages { get; set; }
+    public bool RejectCookies { get; set; } = true;
+    public bool HttpsOnly { get; set; } = true;
+    /// <summary>Takes effect at the next start: the browser process gets it once.</summary>
+    public bool HardwareAcceleration { get; set; } = true;
+    public bool BookmarkBar { get; set; } = true;
+    /// <summary>The picture-in-picture window stays in front of other windows.</summary>
+    public bool PipOnTop { get; set; } = true;
+    public HashSet<string> PinnedExtensions { get; set; } = [];
+    /// <summary>Extension ID → its unpacked folder.</summary>
+    public Dictionary<string, string> ExtensionFolders { get; set; } = [];
+    /// <summary>Sites where the ad blocker and the privacy scripts are off.</summary>
+    public HashSet<string> UnfilteredSites { get; set; } = [];
+    /// <summary>Sites the user chose to load without HTTPS.</summary>
+    public HashSet<string> HttpSites { get; set; } = [];
+    public List<string> Tabs { get; set; } = [];
+
+    static string File => Path.Combine(App.DataFolder, "settings.json");
+
+    public static Settings Load()
     {
-        foreach (var window in windows) window.RefreshStartPages(profile);
+        try { return JsonSerializer.Deserialize<Settings>(System.IO.File.ReadAllText(File)) ?? new(); }
+        catch (Exception e) when (e is IOException or JsonException) { return new(); }
     }
 
-    internal async Task<CoreWebView2Environment> GetWebEnvironmentAsync()
+    public void Save()
     {
-        if (environment is null || environment.IsFaulted)
-        {
-            var dataFolder = Path.Combine(DataFolder, "WebView2");
-            environment = CreateWebEnvironmentAsync(dataFolder);
-        }
-
-        return await environment;
+        Directory.CreateDirectory(App.DataFolder);
+        System.IO.File.WriteAllText(File + ".next", JsonSerializer.Serialize(this));
+        System.IO.File.Move(File + ".next", File, overwrite: true);
     }
-
-    private static async Task<CoreWebView2Environment> CreateWebEnvironmentAsync(string dataFolder) =>
-        await CoreWebView2Environment.CreateWithOptionsAsync("", dataFolder, new CoreWebView2EnvironmentOptions());
 }

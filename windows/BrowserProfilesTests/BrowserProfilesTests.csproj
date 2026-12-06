@@ -5,6 +5,6 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../PouBrowser/BrowserProfiles.cs" Link="BrowserProfiles.cs" />
+    <Compile Include="../PouBrowser.Profiles/BrowserProfiles.cs" Link="BrowserProfiles.cs" />
   </ItemGroup>
 </Project>

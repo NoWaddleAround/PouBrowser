@@ -1,908 +1,932 @@
-using System;
-using System.IO;
-using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text.Json;
-using System.Threading.Tasks;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.Web.WebView2.Core;
 using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
+using static PouBrowser.BrowserPolicy;
 
 namespace PouBrowser;
 
+/// <summary>
+/// Window, tabs and address bar, and per tab the rules of Android's <c>BrowserSession.kt</c> on WebView2:
+/// navigation rules, popups, ad blocker, page scripts, HTTPS first.
+/// </summary>
 public sealed partial class MainWindow : Window
 {
-    private readonly App app;
-    private readonly BrowserProfile profile;
-    private readonly BrowserBookmarks bookmarks;
-    private readonly BrowserHistory? history;
-    private readonly BrowserSession? session;
-    private readonly BrowserSearchSettings search;
-    private readonly bool isPrivate;
-    private BrowserTab? lastSelectedRegularTab;
-    private Task? reopeningClosedTab;
-    private bool historyErrorShown;
-    private bool closingForHistory;
-    private bool keepOpenForLaunch;
-
-    internal MainWindow(App app, BrowserProfile profile, bool isPrivate, bool restoreSession, Uri? initialAddress,
-        bool recoveredLaunch)
+    sealed class Tab(TabViewItem item, WebView2 view, bool isPrivate)
     {
-        this.app = app;
-        this.profile = profile;
-        bookmarks = app.BookmarksFor(profile);
-        history = isPrivate ? null : app.HistoryFor(profile);
-        session = isPrivate ? null : app.SessionFor(profile);
-        search = app.SearchFor(profile);
-        this.isPrivate = isPrivate;
+        public readonly TabViewItem Item = item;
+        public readonly WebView2 View = view;
+        public readonly bool Private = isPrivate;
+        public CoreWebView2? Core => View.CoreWebView2;
+        /// <summary>The page on screen, and the one the main frame is loading (its subresources belong to it).</summary>
+        public Uri? Committed, Requested;
+        /// <summary>The main frame's request as WebView2 names it, to tell it from the frames' documents.</summary>
+        public string? Pending;
+        /// <summary>The next navigation is the app's own (address bar, bookmark, restored tab).</summary>
+        public bool AppNavigation;
+        /// <summary>The http address the app upgraded to https; set until the https page loaded.</summary>
+        public Uri? UpgradedFrom;
+        public bool TrustedChain;
+        /// <summary>The link or form browser.js saw the user click, for telling a click from a script's redirect.</summary>
+        public Uri? Tapped;
+        public bool TappedForm;
+        public long TappedAt;
+        public int Blocked;
+        public string GlobalFor = "", PageFor = "";
+        public int GlobalGeneration, PageGeneration;
+        public readonly List<string> GlobalScripts = [], PageScripts = [];
+        public readonly HashSet<string> Frames = [];
+        public Tab? Opener;
+        /// <summary>The WebView2 is set up: restored tabs wait until they are first shown.</summary>
+        public bool Started;
+        public long HiddenAt;
+        /// <summary>The picture-in-picture window the tab's WebView2 is in, if any.</summary>
+        public Window? Pip;
+
+        public Uri? FreshTap() => Environment.TickCount64 - TappedAt < 3000 ? Tapped : null;
+        public Uri? Address => Committed ?? Requested;
+    }
+
+    readonly List<Tab> tabs = [];
+    Tab? current;
+    readonly Stack<(string url, bool isPrivate)> closed = new();
+    readonly Blocker blocker = new();
+    readonly Library library = new(App.DataFolder);
+    readonly Settings settings = Settings.Load();
+    readonly HashSet<string> cookieNotices = [];
+    readonly Lazy<Task<CoreWebView2Environment>> environment;
+    /// <summary>Seeds the fingerprint noise: new at every app start, so sites cannot link visits across runs either.</summary>
+    readonly string key = Guid.NewGuid().ToString("N");
+    readonly string browserScript = Resource("browser.js");
+    readonly Lazy<string> privacyScript, consentScript;
+    readonly Microsoft.UI.Dispatching.DispatcherQueueTimer noticeTimer, sleepTimer;
+    Action? noticeAction;
+    bool editing;
+
+    /// <summary>
+    /// The named channels of Android (<c>pouTap</c>) on WebView2's single one. Pages can post there too, as on
+    /// Android: a forged click report still needs a real user gesture (<c>IsUserInitiated</c>) to count.
+    /// </summary>
+    const string channels = "(() => { try { const post = kind => ({ postMessage: m => { try { chrome.webview.postMessage(kind + '\\n' + m); } catch (e) {} } }); window.pouTap = post('tap'); } catch (e) {} })();";
+
+    public MainWindow(string? start)
+    {
         InitializeComponent();
-        if (isPrivate)
+        Title = "PouBrowser";
+        ExtendsContentIntoTitleBar = true;
+        SetTitleBar(DragArea);
+        // Taskbar and Alt+Tab; the .exe itself carries the same icon (ApplicationIcon).
+        AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "PouBrowser.ico"));
+        environment = new(() => CoreWebView2Environment.CreateWithOptionsAsync(null, Path.Combine(App.DataFolder, "WebView2"), new CoreWebView2EnvironmentOptions
         {
-            Title += " (Private)";
-            HistoryButton.Visibility = Visibility.Collapsed;
-            ReopenClosedTabItem.Visibility = Visibility.Collapsed;
-            SearchEngineItem.Visibility = Visibility.Collapsed;
-            SharedTabsMenu.Visibility = Visibility.Collapsed;
-            DownloadFolderItem.IsEnabled = false;
-        }
-        if (profile != BrowserProfile.Default) Title += $" — {profile.Name}";
-        AppWindow.Closing += WaitForHistoryBeforeClosing;
+            // The app's own blocker covers Edge's tracking prevention with more lists; checking twice only costs time.
+            EnableTrackingPrevention = false,
+            AreBrowserExtensionsEnabled = true,
+            // Off: everything is drawn without the graphics card. Slower, but screen sharing (Discord) then sees videos
+            // that hardware decoding hides. Chromium picks GPU rasterization and video decoding on its own otherwise.
+            AdditionalBrowserArguments = settings.HardwareAcceleration ? "" : "--disable-gpu --disable-gpu-compositing",
+        }).AsTask());
+        privacyScript = new(() => Wrapped("privacy.js"));
+        consentScript = new(() => Wrapped("autoconsent.js"));
+        Address.PlaceholderText = L("Suchen oder Adresse eingeben", "Search or enter address");
+        noticeTimer = DispatcherQueue.CreateTimer();
+        noticeTimer.Interval = TimeSpan.FromSeconds(6);
+        noticeTimer.Tick += (_, _) => { noticeTimer.Stop(); Notice.IsOpen = false; };
+        // Tabs out of sight for five minutes sleep, as Edge's sleeping tabs: no CPU, less memory. They wake when shown.
+        sleepTimer = DispatcherQueue.CreateTimer();
+        sleepTimer.Interval = TimeSpan.FromMinutes(1);
+        sleepTimer.Tick += (_, _) => Sleep();
+        sleepTimer.Start();
+        blocker.Changed += () => DispatcherQueue.TryEnqueue(UpdateChrome);
+        _ = blocker.Refresh();
+        AddShortcuts();
+
+        var restore = settings.Tabs.Select(u => WebUrl(u)).OfType<Uri>().ToList();
+        if (start != null && WebUrl(start) is { } link && !restore.Contains(link)) restore.Add(link);
+        if (restore.Count == 0) NewTab(null);
+        foreach (var url in restore) NewTab(url, select: url == restore[^1], lazy: true);
+        ShowBookmarks();
+        _ = FetchIcons();
         Closed += (_, _) =>
         {
-            SaveSession();
-            foreach (BrowserTab tab in Tabs.TabItems) tab.Close();
+            library.Flush();
+            foreach (var t in tabs.ToList()) t.Pip?.Close();
+            settings.Tabs = tabs.Where(t => !t.Private).Select(t => t.Address?.AbsoluteUri).OfType<string>().ToList();
+            settings.Save();
         };
-        if (restoreSession && session?.Load() is { } saved)
-        {
-            foreach (var address in saved.Tabs)
-                AddTab(initialAddress: address is null ? null : BrowserAddress.WebUrl(address), select: false);
-            lastSelectedRegularTab = (BrowserTab)Tabs.TabItems[saved.Selected];
-            Tabs.SelectedItem = lastSelectedRegularTab;
-            // A closing process may have saved the new tab before its acknowledgement reached the sender.
-            if (recoveredLaunch && initialAddress is not null &&
-                string.Equals(lastSelectedRegularTab.SessionAddress, initialAddress.OriginalString, StringComparison.Ordinal))
-                initialAddress = null;
-        }
-        if (initialAddress is not null || Tabs.TabItems.Count == 0) AddTab(initialAddress: initialAddress);
     }
 
-    private BrowserTab? SelectedTab => Tabs.SelectedItem as BrowserTab;
+    static string Resource(string name) => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Resources", name));
 
-    internal bool IsRegularWindowFor(BrowserProfile target) => !isPrivate && profile.Id == target.Id;
+    /// <summary>A shared page script with its app-side names, which no page and no other site can read.</summary>
+    string Wrapped(string file) => "(() => {\nconst pouKey = \"" + key + "\";\n" +
+        "const pouTell = (kind, text) => { try { chrome.webview.postMessage('privacy\\n' + kind + '\\n' + text); } catch (e) {} };\n" +
+        Resource(file) + "\n})();";
 
-    internal bool AcceptLaunch(Uri? address)
+    bool Filtered(Uri? url) => url == null || !settings.UnfilteredSites.Contains(Site(url));
+
+    // Tabs
+
+    Tab NewTab(Uri? url, bool isPrivate = false, bool select = true, int? at = null, bool lazy = false)
     {
-        if (isPrivate) return false;
-        if (AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } minimized)
-            minimized.Restore();
-        Activate();
-        if (closingForHistory) keepOpenForLaunch = true;
-        if (address is not null) AddTab(initialAddress: address);
-        return true;
-    }
-
-    private async void WaitForHistoryBeforeClosing(AppWindow sender, AppWindowClosingEventArgs args)
-    {
-        if (closingForHistory)
-        {
-            args.Cancel = true;
-            return;
-        }
-
-        var pending = history?.DrainAsync();
-        if (reopeningClosedTab is { IsCompleted: false } reopening)
-            pending = pending is null ? reopening : Task.WhenAll(pending, reopening);
-        if (pending is null || pending.IsCompleted) return;
-        args.Cancel = true;
-        closingForHistory = true;
-        try
-        {
-            await Task.Yield();
-            await pending;
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
-        {
-            // The browser reports history errors while open. A storage failure must not trap the window.
-        }
-        finally
-        {
-            closingForHistory = false;
-            if (keepOpenForLaunch)
-            {
-                keepOpenForLaunch = false;
-            }
-            else
-            {
-                AppWindow.Closing -= WaitForHistoryBeforeClosing;
-                Close();
-            }
-        }
-    }
-
-    private void SaveSession()
-    {
-        if (session is null) return;
-        var tabs = Tabs.TabItems.OfType<BrowserTab>().Where(tab => !tab.IsPopup && !tab.Closed).ToArray();
-        var selected = Array.IndexOf(tabs, lastSelectedRegularTab);
-        try
-        {
-            session.Save(new BrowserSessionSnapshot(tabs.Select(tab => tab.SessionAddress).ToArray(), selected));
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
-        {
-            System.Diagnostics.Debug.WriteLine("Could not save this profile's tabs.");
-        }
-    }
-
-    private BrowserTab AddTab(bool isPopup = false, Uri? initialAddress = null, bool select = true)
-    {
-        var tab = new BrowserTab(isPopup, initialAddress);
-        tab.View.Loaded += async (_, _) =>
-        {
-            if (tab.Started || tab.Closed) return;
-            tab.Started = true;
-            CoreWebView2? ready = null;
-            try
-            {
-                var environment = await app.GetWebEnvironmentAsync();
-                if (tab.Closed) return;
-                var webViewProfile = profile.WebViewProfileName(isPrivate);
-                if (webViewProfile is not null)
-                {
-                    var options = environment.CreateCoreWebView2ControllerOptions();
-                    options.ProfileName = webViewProfile;
-                    options.IsInPrivateModeEnabled = isPrivate;
-                    await tab.View.EnsureCoreWebView2Async(environment, options);
-                }
-                else
-                {
-                    await tab.View.EnsureCoreWebView2Async(environment);
-                }
-                if (tab.Closed) return;
-
-                var core = tab.View.CoreWebView2;
-                if (core.Profile.IsInPrivateModeEnabled != isPrivate ||
-                    (webViewProfile is not null &&
-                     !string.Equals(core.Profile.ProfileName, webViewProfile, StringComparison.OrdinalIgnoreCase)))
-                {
-                    tab.View.Close();
-                    tab.ShowStatus("WebView2 did not open the requested browser profile.");
-                    return;
-                }
-                Configure(tab, core);
-                if (isPopup)
-                    core.WindowCloseRequested += (_, _) => CloseTab(tab);
-                else
-                {
-                    tab.Core = core;
-                    tab.ObserveAudio(core);
-                    if (tab.SessionAddress is { } address) core.Navigate(address);
-                    else OpenStartPage(tab);
-                }
-                ready = core;
-            }
-            catch (Exception error)
-            {
-                if (!tab.Closed)
-                    tab.ShowStatus($"Could not start WebView2 (0x{error.HResult:X8}). Close this tab and try again.");
-            }
-            finally
-            {
-                tab.Initialization.TrySetResult(ready);
-                if (!tab.Closed && SelectedTab == tab)
-                {
-                    RefreshButtons();
-                    if (tab.Core is not null && initialAddress is null)
-                        (tab.StartPageAddress ?? Address).Focus(FocusState.Programmatic);
-                }
-            }
-        };
-        Tabs.TabItems.Add(tab);
-        if (select) Tabs.SelectedItem = tab;
+        var view = new WebView2 { Visibility = Visibility.Collapsed };
+        var item = new TabViewItem { Header = isPrivate ? L("Privat", "Private") : url?.Host ?? L("Neuer Tab", "New tab") };
+        if (!isPrivate && url != null && File.Exists(IconFile(url.Host)))
+            item.IconSource = new ImageIconSource { ImageSource = CachedIcon(url.Host) };
+        if (isPrivate) item.IconSource = new FontIconSource { Glyph = "" };
+        var tab = new Tab(item, view, isPrivate) { Requested = url };
+        item.Tag = tab;
+        Host.Children.Add(view);
+        var index = Math.Min(at ?? tabs.Count, tabs.Count);
+        tabs.Insert(index, tab);
+        Tabs.TabItems.Insert(index, item);
+        if (select) Tabs.SelectedItem = item;
+        if (!lazy) Start(tab);
         return tab;
     }
 
-    private void Configure(BrowserTab tab, CoreWebView2 core)
+    void Start(Tab tab)
     {
-        core.Settings.AreHostObjectsAllowed = false;
-        core.Settings.IsWebMessageEnabled = false;
-        core.Settings.IsPasswordAutosaveEnabled = false;
-        core.Settings.IsGeneralAutofillEnabled = false;
-        if (isPrivate)
-            core.PermissionRequested += (_, args) => args.SavesInProfile = false;
-
-        ulong? latestNavigation = null;
-        Uri? latestTarget = null;
-        core.NavigationStarting += (_, args) =>
-        {
-            args.Cancel = BrowserAddress.WebUrl(args.Uri) is null && args.Uri != "about:blank";
-            if (!args.Cancel)
-            {
-                if (args.Uri != "about:blank") tab.ShowWebPage();
-                latestNavigation = args.NavigationId;
-                latestTarget = BrowserAddress.ExternalWebUrl(args.Uri);
-                tab.ConnectionDocument = null;
-                tab.PermissionDocument = null;
-                if (SelectedTab == tab) RefreshButtons();
-            }
-            else if (latestNavigation == args.NavigationId) latestNavigation = null;
-            tab.ShowStatus(args.Cancel ? "This address cannot open in PouBrowser." : "");
-        };
-        core.LaunchingExternalUriScheme += (_, args) => args.Cancel = true;
-        core.ServerCertificateErrorDetected += (_, args) => args.Action = CoreWebView2ServerCertificateErrorAction.Cancel;
-        core.NewWindowRequested += async (_, args) => await OpenPopupAsync(tab, args);
-        core.ContextMenuRequested += (_, args) => AddOpenLinkCommand(tab, core, args);
-        core.DocumentTitleChanged += (_, _) =>
-            tab.Header = string.IsNullOrWhiteSpace(core.DocumentTitle) ? "New tab" : core.DocumentTitle;
-        core.SourceChanged += (_, _) =>
-        {
-            if (session is not null && !tab.IsPopup && !tab.Closed)
-                tab.SessionAddress = BrowserAddress.SessionAddress(core.Source);
-            if (SelectedTab == tab) RefreshToolbar();
-        };
-        core.HistoryChanged += (_, _) =>
-        {
-            if (SelectedTab == tab) RefreshButtons();
-        };
-        core.NavigationCompleted += async (_, args) =>
-        {
-            if (tab.Closed || latestNavigation != args.NavigationId) return;
-            var certificateIssue = args.IsSuccess ? null : CertificateIssue(args.WebErrorStatus);
-            if (args.IsSuccess && BrowserAddress.ExternalWebUrl(core.Source) is { } source)
-                tab.ConnectionDocument = new SiteConnectionDocument(source, null);
-            else if (certificateIssue is not null && latestTarget is { Scheme: "https" } failed)
-            {
-                tab.ConnectionDocument = new SiteConnectionDocument(failed, certificateIssue);
-                tab.ShowStatus("Certificate error. The connection was blocked.");
-            }
-            else if (!args.IsSuccess && args.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
-                tab.ShowStatus($"Page could not load ({args.WebErrorStatus}).");
-
-            if (!isPrivate && args.IsSuccess && args.HttpStatusCode < 400 &&
-                BrowserAddress.PermissionOrigin(core.Source) is { } origin)
-            {
-                tab.PermissionDocument = new SitePermissionDocument(origin);
-            }
-            if (SelectedTab == tab) RefreshButtons();
-
-            if (history is not null && !tab.IsPopup && !closingForHistory && args.IsSuccess && args.HttpStatusCode < 400)
-            {
-                try
-                {
-                    await history.RecordAsync(core.Source, core.DocumentTitle, DateTimeOffset.UtcNow);
-                    historyErrorShown = false;
-                }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException or InvalidDataException)
-                {
-                    if (!tab.Closed && !historyErrorShown)
-                    {
-                        tab.ShowStatus("Could not save this visit to history.");
-                        historyErrorShown = true;
-                    }
-                }
-            }
-        };
+        if (tab.Started) return;
+        tab.Started = true;
+        _ = Setup(tab, tab.Requested);
     }
 
-    private async Task OpenPopupAsync(BrowserTab opener, CoreWebView2NewWindowRequestedEventArgs args)
+    void Select(Tab tab)
     {
-        args.Handled = true;
-        if (opener.Closed || !args.IsUserInitiated ||
-            (args.Uri != "about:blank" && BrowserAddress.WebUrl(args.Uri) is null)) return;
-
-        var deferral = args.GetDeferral();
-        BrowserTab? popup = null;
-        var attached = false;
-        try
+        if (current is { Core: { } before, Pip: null } && current != tab)
         {
-            popup = AddTab(isPopup: true);
-            var core = await popup.Initialization.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            if (opener.Closed || popup.Closed) return;
-            if (core is null)
-            {
-                opener.ShowStatus("The popup could not be opened.");
-                return;
-            }
-
-            // Let WebView2 perform the original navigation and preserve the opener.
-            args.NewWindow = core;
-            popup.Core = core;
-            popup.ObserveAudio(core);
-            attached = true;
-            if (SelectedTab == popup) RefreshToolbar();
+            before.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Low;
+            current.HiddenAt = Environment.TickCount64;
         }
-        catch (Exception error) when (error is COMException or TimeoutException or InvalidOperationException)
+        if (tab.Core is { } core) core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal;
+        current = tab;
+        Start(tab);
+        foreach (var t in tabs) if (t.Pip == null) t.View.Visibility = t == tab ? Visibility.Visible : Visibility.Collapsed;
+        ShowPipNote();
+        Notice.IsOpen = false;
+        UpdateChrome();
+        if (tab.Address == null) Address.Focus(FocusState.Programmatic);
+        else tab.View.Focus(FocusState.Programmatic);
+    }
+
+    async void Sleep()
+    {
+        foreach (var tab in tabs.ToList())
         {
-            if (!opener.Closed) opener.ShowStatus("The popup could not be opened.");
+            if (tab == current || tab.Pip != null || tab.Core is not { } core || core.IsSuspended || core.IsDocumentPlayingAudio ||
+                Environment.TickCount64 - tab.HiddenAt < 5 * 60_000) continue;
+            try { await core.TrySuspendAsync(); }
+            catch (Exception) { }   // shown again meanwhile, or closed
         }
-        finally
+    }
+
+    void Close(Tab tab)
+    {
+        tab.Pip?.Close();
+        if (tab.Address is { } url) closed.Push((url.AbsoluteUri, tab.Private));
+        var index = tabs.IndexOf(tab);
+        tabs.Remove(tab);
+        Tabs.TabItems.Remove(tab.Item);
+        Host.Children.Remove(tab.View);
+        tab.View.Close();
+        if (tabs.Count == 0) { Close(); return; }
+        if (tab == current) Tabs.SelectedItem = tabs[Math.Min(index, tabs.Count - 1)].Item;
+    }
+
+    void Tabs_AddTabButtonClick(TabView sender, object args) => NewTab(null);
+    void Tabs_TabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args) => Close((Tab)args.Tab.Tag);
+    void Tabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (Tabs.SelectedItem is TabViewItem { Tag: Tab tab }) Select(tab);
+    }
+
+    async Task Setup(Tab tab, Uri? url)
+    {
+        var env = await environment.Value;
+        if (tab.Private)
         {
+            var options = env.CreateCoreWebView2ControllerOptions();
+            options.IsInPrivateModeEnabled = true;
+            await tab.View.EnsureCoreWebView2Async(env, options);
+        }
+        else await tab.View.EnsureCoreWebView2Async(env);
+        var core = tab.Core!;
+        if (!tab.Private && extensionProfile == null) _ = LoadExtensions(core.Profile);
+        // Edge keeps passwords and form data in the profile until PouBrowser has its own manager (Library.kt).
+        core.Settings.IsStatusBarEnabled = true;
+
+        await core.AddScriptToExecuteOnDocumentCreatedAsync(channels);
+        await core.AddScriptToExecuteOnDocumentCreatedAsync(browserScript);
+
+        core.WebMessageReceived += (_, e) => Message(tab, e);
+        core.FrameCreated += (_, e) => e.Frame.WebMessageReceived += (_, m) => Message(tab, m);
+        core.NavigationStarting += (_, e) => Navigating(tab, e);
+        core.NewWindowRequested += (_, e) => Popup(tab, e);
+        core.WindowCloseRequested += (_, _) => { if (tab.Opener != null && tabs.Contains(tab)) Close(tab); };
+        core.LaunchingExternalUriScheme += (_, e) =>
+        {
+            e.Cancel = true;
+            if (tab == current) Show(L("App-Weiterleitung blockiert", "App redirect blocked"));
+        };
+        // Every request, frames and workers included: the ad blocker.
+        core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All, CoreWebView2WebResourceRequestSourceKinds.All);
+        core.WebResourceRequested += (_, e) => Request(tab, env, e);
+        core.NavigationCompleted += (_, e) => Completed(tab, e);
+        core.SourceChanged += (_, _) => { if (tab == current) UpdateChrome(); };
+        core.HistoryChanged += (_, _) => { if (tab == current) UpdateChrome(); };
+        core.DocumentTitleChanged += (_, _) =>
+        {
+            var title = core.DocumentTitle.Length > 250 ? core.DocumentTitle[..250] : core.DocumentTitle;
+            tab.Item.Header = title.Length > 0 ? title : core.Source;
+            ToolTipService.SetToolTip(tab.Item, title);
+            if (!tab.Private && WebUrl(core.Source) is { } page) library.Retitle(page, title);
+        };
+        core.FaviconChanged += async (_, _) =>
+        {
+            if (tab.Private) return;
             try
             {
-                deferral.Complete();
+                using var stream = await core.GetFaviconAsync(CoreWebView2FaviconImageFormat.Png);
+                using var copy = new MemoryStream();
+                await stream.AsStreamForRead().CopyToAsync(copy);
+                var bytes = copy.ToArray();
+                if (bytes.Length == 0) { tab.Item.IconSource = null; return; }
+                var image = new BitmapImage();
+                await image.SetSourceAsync(new MemoryStream(bytes).AsRandomAccessStream());
+                tab.Item.IconSource = new ImageIconSource { ImageSource = image };
+                // Kept for the bookmarks bar and restored tabs, as Android keeps them for the start page.
+                if (WebUrl(core.Source) is { } page) await SaveIcon(page.Host, bytes);
             }
-            catch (Exception error) when (error is COMException or InvalidOperationException)
-            {
-                attached = false;
-                if (!opener.Closed) opener.ShowStatus("The popup could not be opened.");
-            }
-
-            if (!attached && popup is not null) CloseTab(popup);
-        }
-    }
-
-    private void RefreshToolbar()
-    {
-        printContextVersion++;
-        var source = SelectedTab?.Core?.Source;
-        Address.Text = source is null || source == "about:blank" ? "" : source;
-        RefreshButtons();
-    }
-
-    private void RefreshButtons()
-    {
-        var core = SelectedTab?.Core;
-        Back.IsEnabled = core?.CanGoBack == true;
-        Forward.IsEnabled = core?.CanGoForward == true;
-        Reload.IsEnabled = core is not null;
-        RefreshSiteInfo();
-        Go.IsEnabled = core is not null;
-        DownloadsButton.IsEnabled = core is not null;
-        PrivacyMenu.IsEnabled = !isPrivate && core is not null;
-        FindOnPageItem.IsEnabled = core is not null;
-        PrintPageItem.IsEnabled = CanPrintPage;
-        SavePdfItem.IsEnabled = CanPrintPage;
-        DeveloperToolsItem.IsEnabled = core is not null;
-        Address.IsEnabled = core is not null;
-        Address.PlaceholderText = core is not null ? "Search or enter an address" : "Address";
-    }
-
-    private void Navigate()
-    {
-        if (SelectedTab is { } tab) Navigate(tab, Address.Text);
-    }
-
-    private void Navigate(BrowserTab tab, string text)
-    {
-        if (tab.Core is null) return;
-        Uri? destination;
-        try
+            catch (Exception) { tab.Item.IconSource = null; }
+        };
+        core.ContainsFullScreenElementChanged += (_, _) =>
         {
-            destination = search.Destination(text);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            var full = core.ContainsFullScreenElement;
+            // A tab in picture in picture leaves the browser window as it is.
+            if (tab.Pip != null) return;
+            AppWindow.SetPresenter(full ? AppWindowPresenterKind.FullScreen : AppWindowPresenterKind.Default);
+            Tabs.Visibility = Toolbar.Visibility = full ? Visibility.Collapsed : Visibility.Visible;
+            BookmarkBar.Visibility = full || !settings.BookmarkBar ? Visibility.Collapsed : Visibility.Visible;
+        };
+        core.ContextMenuRequested += (_, e) => VideoMenu(tab, env, e);
+        core.ServerCertificateErrorDetected += (_, e) => CertificateError(tab, e);
+        core.BasicAuthenticationRequested += (_, e) => Login(tab, e);
+        core.DownloadStarting += (_, e) => Download(tab, e);
+        core.ProcessFailed += (_, e) =>
         {
-            tab.ShowStatus("Could not read the search engine for this profile.");
-            return;
-        }
-        if (destination is null)
-        {
-            tab.ShowStatus("Enter an HTTP or HTTPS address, or a search query.");
-            return;
-        }
+            if (tab != current) return;
+            var hung = e.ProcessFailedKind == CoreWebView2ProcessFailedKind.RenderProcessUnresponsive;
+            Show(hung ? L("Seite reagiert nicht", "The page is not responding") : L("Seitenprozess beendet", "The page's process ended"),
+                L("Neu laden", "Reload"), () => tab.Core?.Reload(), lasting: true);
+        };
 
-        OpenAddress(tab, destination);
+        // Not before the ad blocker has read its lists: otherwise the page open at launch loads unfiltered.
+        await blocker.Ready;
+        if (url != null && tabs.Contains(tab)) Load(tab, url);
     }
 
-    private void OpenAddress(BrowserTab tab, Uri address)
+    // Loading
+
+    void Open(string text)
     {
-        if (tab.Core is not { } core) return;
-        core.Navigate(address.AbsoluteUri);
-        if (session is not null && !tab.IsPopup) tab.SessionAddress = address.AbsoluteUri;
-        tab.ShowWebPage();
+        var tab = current;
+        if (tab == null || Destination(text, SearchEngines[Math.Clamp(settings.Engine, 0, SearchEngines.Length - 1)]) is not { } url) return;
+        Load(tab, url);
         tab.View.Focus(FocusState.Programmatic);
     }
 
-    private void AddressKeyDown(object sender, KeyRoutedEventArgs args)
+    void Load(Tab tab, Uri requested)
     {
-        if (args.Key != VirtualKey.Enter) return;
-        args.Handled = true;
-        Navigate();
+        var url = HttpsFirst(tab, requested);
+        if (tab.Core == null) return;
+        tab.AppNavigation = true;
+        tab.TrustedChain = true;
+        tab.Requested = url;
+        Prepare(tab, url);
+        tab.Core.Navigate(url.AbsoluteUri);
+        if (tab == current) UpdateChrome();
     }
 
-    private void GoToAddress(object sender, RoutedEventArgs args) => Navigate();
-
-    private async void OpenHistory(object sender, RoutedEventArgs args)
+    /// <summary>The https address to load instead of <paramref name="url"/>, or <paramref name="url"/> itself.</summary>
+    Uri HttpsFirst(Tab tab, Uri url)
     {
-        if (history is null || closingForHistory) return;
-        try
-        {
-            var list = new ListView { MaxHeight = 340 };
-            var message = new TextBlock { TextWrapping = TextWrapping.Wrap };
-            try
-            {
-                foreach (var visit in await history.ListAsync())
-                {
-                    var item = new StackPanel();
-                    item.Children.Add(new TextBlock { Text = visit.Title, TextTrimming = TextTrimming.CharacterEllipsis });
-                    item.Children.Add(new TextBlock { Text = visit.Address, TextTrimming = TextTrimming.CharacterEllipsis });
-                    item.Children.Add(new TextBlock { Text = visit.VisitedAt.ToLocalTime().ToString("g") });
-                    list.Items.Add(new ListViewItem { Content = item, Tag = visit });
-                }
-                if (list.Items.Count == 0) message.Text = "No visits in this profile.";
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
-            {
-                message.Text = "Could not read the history for this profile.";
-            }
-
-            if (Tabs.XamlRoot is not { } xamlRoot) return;
-            var dialog = new ContentDialog
-            {
-                XamlRoot = xamlRoot, Title = "History",
-                Content = new StackPanel { Spacing = 8, Children = { message, list } },
-                PrimaryButtonText = "Open in new tab", SecondaryButtonText = "Clear history…", CloseButtonText = "Close",
-                IsPrimaryButtonEnabled = false,
-            };
-            list.SelectionChanged += (_, _) => dialog.IsPrimaryButtonEnabled = list.SelectedItem is not null;
-
-            var choice = await dialog.ShowAsync();
-            if (choice == ContentDialogResult.Primary && list.SelectedItem is ListViewItem { Tag: BrowserVisit selected } &&
-                BrowserAddress.WebUrl(selected.Address) is { } address)
-            {
-                AddTab(initialAddress: address);
-            }
-            else if (choice == ContentDialogResult.Secondary && Tabs.XamlRoot is { } confirmationRoot)
-            {
-                var ranges = new (string Label, TimeSpan? Age)[]
-                {
-                    ("Last hour", TimeSpan.FromHours(1)),
-                    ("Last 24 hours", TimeSpan.FromDays(1)),
-                    ("Last 7 days", TimeSpan.FromDays(7)),
-                    ("All time", null),
-                };
-                var range = new ComboBox
-                {
-                    Header = "Time range",
-                    ItemsSource = Array.ConvertAll(ranges, item => item.Label),
-                    SelectedIndex = 0,
-                };
-                var confirmation = new ContentDialog
-                {
-                    XamlRoot = confirmationRoot, Title = "Clear browsing history?",
-                    Content = new StackPanel
-                    {
-                        Spacing = 8,
-                        Children = { new TextBlock { Text = "Remove saved visits and closed tabs for this profile." }, range },
-                    },
-                    PrimaryButtonText = "Clear history", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
-                };
-                if (await confirmation.ShowAsync() == ContentDialogResult.Primary && !closingForHistory &&
-                    range.SelectedIndex >= 0)
-                {
-                    var age = ranges[range.SelectedIndex].Age;
-                    await history.ClearAsync(age is { } duration ? DateTimeOffset.UtcNow - duration : null);
-                    app.RefreshStartPages(profile);
-                    SelectedTab?.ShowStatus("History cleared.", InfoBarSeverity.Informational);
-                }
-            }
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or COMException or
-            InvalidOperationException or InvalidDataException or JsonException)
-        {
-            SelectedTab?.ShowStatus("Could not open or clear history.");
-        }
+        if (!settings.HttpsOnly || settings.HttpSites.Contains(Site(url)) || BrowserPolicy.HttpsFirst(url) is not { } secure) return url;
+        tab.UpgradedFrom = url;
+        return secure;
     }
 
-    private void BookmarkPage(object sender, RoutedEventArgs args)
+    /// <summary>https did not work for the page the user wanted over http: say so, and offer it unencrypted.</summary>
+    void HttpsFailed(Tab tab)
     {
-        var tab = SelectedTab;
-        if (tab is null) return;
-        if (tab.Core is not { } core || BrowserAddress.WebUrl(core.Source) is not { } address)
+        if (tab.UpgradedFrom is not { } plain) return;
+        tab.UpgradedFrom = null;
+        if (tab != current) return;
+        Show(L($"{Host(plain)} bietet keine sichere Verbindung", $"{Host(plain)} has no secure connection"),
+            L("Trotzdem laden (unsicher)", "Load anyway (not secure)"), () =>
+            {
+                settings.HttpSites.Add(Site(plain));
+                settings.Save();
+                Load(tab, plain);
+            }, lasting: true);
+    }
+
+    void Navigating(Tab tab, CoreWebView2NavigationStartingEventArgs e)
+    {
+        // about:blank, and extension pages (options, opened from the extensions menu).
+        if (e.Uri == "about:blank" || e.Uri.StartsWith("chrome-extension://", StringComparison.Ordinal)) return;
+        var url = WebUrl(e.Uri);
+        void Refuse(string text, Uri? offer = null)
         {
-            tab.ShowStatus("Open a web page before adding a bookmark.");
+            e.Cancel = true;
+            if (tab == current) Show(text, offer);
+        }
+        if (url == null)
+        {
+            Refuse(L("App-Weiterleitung blockiert", "App redirect blocked"));
             return;
         }
-
-        try
+        var own = tab.AppNavigation || e.NavigationKind != CoreWebView2NavigationKind.NewDocument;
+        tab.AppNavigation = false;
+        if (!own)
         {
-            var added = bookmarks.Add(address.AbsoluteUri, core.DocumentTitle);
-            if (added) app.RefreshStartPages(profile);
-            tab.ShowStatus(added ? "Bookmark added." : "This page is already bookmarked.", InfoBarSeverity.Informational);
+            if (url.AbsolutePath.EndsWith(".ics", StringComparison.OrdinalIgnoreCase))
+            {
+                Refuse(L("Kalender-Datei blockiert · ", "Calendar file blocked · ") + Host(url));
+                return;
+            }
+            var from = tab.Committed;
+            // A click alone is no proof: ad scripts send the tab away from inside the click handler. The
+            // navigation must go to the link or form that browser.js saw the user click.
+            var gesture = e.IsUserInitiated && tab == current && tab.FreshTap() is { } tapped && SameTarget(tapped, url, tab.TappedForm);
+            if (!AllowsNavigation(from, url, gesture, e.IsRedirected, tab.TrustedChain))
+            {
+                Refuse(L("Weiterleitung blockiert · ", "Redirect blocked · ") + Host(url), url);
+                return;
+            }
+            // A popup's first page counts as opened from its opener, for the filter lists' `$popup` rules.
+            if (Filtered(from) && blocker.BlocksPage(url, from ?? tab.Opener?.Address))
+            {
+                Refuse(L("Von Filterliste blockiert · ", "Blocked by a filter list · ") + Host(url), url);
+                return;
+            }
+            // An https page that sends back to http of the same host has no secure version.
+            if (e.IsRedirected && tab.UpgradedFrom is { } upgraded && url.Scheme == "http" && Host(url) == Host(upgraded) && !settings.HttpSites.Contains(Site(url)))
+            {
+                e.Cancel = true;
+                HttpsFailed(tab);
+                return;
+            }
+            if (!e.IsRedirected) tab.UpgradedFrom = null;
+            var next = HttpsFirst(tab, url);
+            if (next == url && gesture && !e.IsRedirected && !tab.TappedForm) next = CleanUrl(url);
+            if (next != url)
+            {
+                e.Cancel = true;
+                DispatcherQueue.TryEnqueue(() => Load(tab, next));
+                return;
+            }
+            if (!e.IsRedirected) tab.TrustedChain = gesture;
         }
-        catch (InvalidDataException)
-        {
-            tab.ShowStatus("The saved bookmark is unreadable. Use Remove this page's bookmark, then add it again.");
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
-        {
-            tab.ShowStatus("Could not save this bookmark.");
-        }
+        tab.Pending = e.Uri;
+        tab.Requested = url;
+        if (!e.IsRedirected) tab.Blocked = 0;
+        Prepare(tab, url);
+        if (tab == current) UpdateChrome();
     }
 
-    private void RemovePageBookmark(object sender, RoutedEventArgs args)
+    void Popup(Tab tab, CoreWebView2NewWindowRequestedEventArgs e)
     {
-        var tab = SelectedTab;
-        if (tab is null) return;
-        if (tab.Core is not { } core || BrowserAddress.WebUrl(core.Source) is not { } address)
+        e.Handled = true;
+        if (WebUrl(e.Uri) is not { } to) return;
+        if (!e.IsUserInitiated)
         {
-            tab.ShowStatus("Open a bookmarked page first.");
+            if (tab == current) Show(L("Popup blockiert", "Popup blocked"), to);
             return;
         }
-
-        try
+        if (Filtered(tab.Address) && blocker.BlocksPage(to, tab.Address))
         {
-            var removed = bookmarks.Remove(address.AbsoluteUri);
-            if (removed) app.RefreshStartPages(profile);
-            tab.ShowStatus(removed ? "Bookmark removed." : "This page is not bookmarked.", InfoBarSeverity.Informational);
+            if (tab == current) Show(L("Von Filterliste blockiert · ", "Blocked by a filter list · ") + Host(to), to);
+            return;
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        // Ctrl-click: a tab behind this one, as in every desktop browser.
+        var background = (GetAsyncKeyState(0x11) & 0x8000) != 0;
+        NewTab(CleanUrl(to), tab.Private, select: !background, at: tabs.IndexOf(tab) + 1).Opener = tab;
+    }
+
+    [DllImport("user32.dll")]
+    static extern short GetAsyncKeyState(int key);
+
+    void Request(Tab tab, CoreWebView2Environment env, CoreWebView2WebResourceRequestedEventArgs e)
+    {
+        if (WebUrl(e.Request.Uri) is not { } url) return;
+        if (e.ResourceContext == CoreWebView2WebResourceContext.Document && WithoutFragment(e.Request.Uri) == WithoutFragment(tab.Pending)) return;
+        var page = tab.Requested ?? tab.Committed;
+        if (page == null || !Filtered(page)) return;
+        // An embedded frame (a video player, an ad) gets the rules for its own host before it loads.
+        if (e.ResourceContext == CoreWebView2WebResourceContext.Document && tab.Frames.Add(Host(url)) && blocker.FrameScript(Host(url)) is { } script)
+            AddPageScript(tab, Host(url), script, tab.PageGeneration);
+        var referer = e.Request.Headers.Contains("Referer") ? e.Request.Headers.GetHeader("Referer") : null;
+        if (!blocker.Blocks(url, page, referer, e.ResourceContext)) return;
+        e.Response = env.CreateWebResourceResponse(null, 403, "Blocked by PouBrowser", "Cache-Control: no-store");
+        tab.Blocked++;
+        if (tab == current) BlockedText.Text = tab.Blocked.ToString();
+    }
+
+    static string? WithoutFragment(string? url) => url?.Split('#')[0];
+
+    void Completed(Tab tab, CoreWebView2NavigationCompletedEventArgs e)
+    {
+        var core = tab.Core!;
+        var page = WebUrl(core.Source);
+        if (e.IsSuccess && e.HttpStatusCode is not (404 or 410))
         {
-            tab.ShowStatus("Could not remove this bookmark.");
+            tab.Committed = page;
+            tab.TrustedChain = false;
+            tab.UpgradedFrom = null;
+            if (!tab.Private && page != null) library.Visited(page, core.DocumentTitle);
+            OfferExtension(tab);
+        }
+        else if (e.WebErrorStatus != CoreWebView2WebErrorStatus.OperationCanceled)
+        {
+            tab.TrustedChain = false;
+            if (tab.UpgradedFrom != null && tab.Requested is { } failed && Host(failed) == Host(tab.UpgradedFrom)) HttpsFailed(tab);
+            else if (tab == current && tab.Requested is { } lost && Site(lost) != "archive.org" && !IsLocal(Host(lost)) &&
+                (e.HttpStatusCode is 404 or 410 || e.WebErrorStatus is CoreWebView2WebErrorStatus.HostNameNotResolved or CoreWebView2WebErrorStatus.CannotConnect))
+                Show(L("Seite nicht erreichbar – Archiv-Version?", "Page unavailable – archived copy?"),
+                    WebUrl("https://web.archive.org/web/2/" + lost.GetLeftPart(UriPartial.Query)), lasting: true);
+        }
+        if (tab == current) UpdateChrome();
+    }
+
+    // Page scripts
+
+    /// <summary>
+    /// Gets the tab ready for a page before it loads: the scripts that must run ahead of the page's own. Scripts for
+    /// every frame (Dark Reader, generic CSS, privacy) stay across clicks; the page's own rules swap per host.
+    /// WebView2 has no origin list as Android has, so those check <c>location.hostname</c> themselves.
+    /// </summary>
+    async void Prepare(Tab tab, Uri url)
+    {
+        if (tab.Core is not { } core) return;
+        var filtered = Filtered(url);
+        var plan = filtered ? blocker.Plan(url) : null;
+        var global = $"{plan?.Generic}|{settings.DarkPages}|{blocker.Version}|{filtered}|{settings.RejectCookies}";
+        var host = Host(url);
+        var own = $"{host}|{filtered}|{blocker.Version}";
+        if (own != tab.PageFor)
+        {
+            tab.PageFor = own;
+            var generation = ++tab.PageGeneration;
+            foreach (var id in tab.PageScripts) core.RemoveScriptToExecuteOnDocumentCreated(id);
+            tab.PageScripts.Clear();
+            tab.Frames.Clear();
+            if (plan?.Page is { } script) AddPageScript(tab, host, script, generation);
+        }
+        if (global == tab.GlobalFor) return;
+        tab.GlobalFor = global;
+        var round = ++tab.GlobalGeneration;
+        foreach (var id in tab.GlobalScripts) core.RemoveScriptToExecuteOnDocumentCreated(id);
+        tab.GlobalScripts.Clear();
+        var scripts = new List<string>();
+        if (settings.DarkPages) scripts.Add(blocker.DarkScript.Value);
+        if (plan?.Generic == true) scripts.Add(blocker.GenericScript());
+        // Every frame of a protected page: ping links, fingerprint noise, clipboard watch, cookie banners.
+        if (filtered) scripts.Add(privacyScript.Value);
+        if (filtered && settings.RejectCookies) scripts.Add(consentScript.Value);
+        foreach (var script in scripts)
+        {
+            var id = await core.AddScriptToExecuteOnDocumentCreatedAsync(script);
+            if (round != tab.GlobalGeneration) { core.RemoveScriptToExecuteOnDocumentCreated(id); return; }
+            tab.GlobalScripts.Add(id);
         }
     }
 
-    private async void OpenBookmarks(SplitButton sender, SplitButtonClickEventArgs args)
+    async void AddPageScript(Tab tab, string host, string script, int generation)
     {
-        try
-        {
-            var list = new ListView { MaxHeight = 340 };
-            var message = new TextBlock { TextWrapping = TextWrapping.Wrap };
-            var edit = new Button { Content = "Edit selected bookmark…", IsEnabled = false };
-            BrowserBookmark? editing = null;
-            var dialog = new ContentDialog
-            {
-                XamlRoot = Tabs.XamlRoot, Title = "Bookmarks",
-                Content = new StackPanel { Spacing = 8, Children = { message, list, edit } },
-                PrimaryButtonText = "Open in new tab", SecondaryButtonText = "Remove", CloseButtonText = "Close",
-                IsPrimaryButtonEnabled = false, IsSecondaryButtonEnabled = false,
-                DefaultButton = ContentDialogButton.Primary,
-            };
-
-            void LoadBookmarks()
-            {
-                list.Items.Clear();
-                foreach (var bookmark in bookmarks.List())
-                {
-                    var item = new StackPanel();
-                    if (bookmark.FolderPath is { Length: > 0 } path)
-                        item.Children.Add(new TextBlock
-                        {
-                            Text = string.Join(" / ", path), TextTrimming = TextTrimming.CharacterEllipsis,
-                        });
-                    item.Children.Add(new TextBlock { Text = bookmark.Title, TextTrimming = TextTrimming.CharacterEllipsis });
-                    item.Children.Add(new TextBlock { Text = bookmark.Address, TextTrimming = TextTrimming.CharacterEllipsis });
-                    list.Items.Add(new ListViewItem { Content = item, Tag = bookmark });
-                }
-                message.Text = list.Items.Count == 0 ? "No bookmarks in this profile." : "";
-            }
-
-            list.SelectionChanged += (_, _) =>
-            {
-                dialog.IsPrimaryButtonEnabled = list.SelectedItem is not null;
-                dialog.IsSecondaryButtonEnabled = list.SelectedItem is not null;
-                edit.IsEnabled = list.SelectedItem is not null;
-            };
-            edit.Click += (_, _) =>
-            {
-                if (list.SelectedItem is not ListViewItem { Tag: BrowserBookmark bookmark }) return;
-                editing = bookmark;
-                dialog.Hide();
-            };
-            dialog.SecondaryButtonClick += (_, click) =>
-            {
-                click.Cancel = true;
-                if (list.SelectedItem is not ListViewItem { Tag: BrowserBookmark bookmark }) return;
-                try
-                {
-                    if (bookmarks.Remove(bookmark.Address)) app.RefreshStartPages(profile);
-                    LoadBookmarks();
-                }
-                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-                {
-                    message.Text = "Could not remove this bookmark.";
-                }
-            };
-
-            LoadBookmarks();
-            var outcome = await dialog.ShowAsync();
-            if (editing is not null)
-                await EditBookmarkAsync(editing);
-            else if (outcome == ContentDialogResult.Primary &&
-                list.SelectedItem is ListViewItem { Tag: BrowserBookmark selected } &&
-                BrowserAddress.WebUrl(selected.Address) is { } address)
-                AddTab(initialAddress: address);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or COMException or InvalidOperationException)
-        {
-            SelectedTab?.ShowStatus("Could not open bookmarks.");
-        }
+        if (tab.Core is not { } core) return;
+        var id = await core.AddScriptToExecuteOnDocumentCreatedAsync("if (location.hostname === " + Blocker.Quote(host) + ") {\n" + script + "\n}");
+        if (generation == tab.PageGeneration) tab.PageScripts.Add(id);
+        else core.RemoveScriptToExecuteOnDocumentCreated(id);
     }
 
-    private void OpenWindow(SplitButton sender, SplitButtonClickEventArgs args) => app.OpenWindow(profile, isPrivate);
-    private void OpenRegularWindow(object sender, RoutedEventArgs args) => app.OpenWindow(profile);
-    private void OpenPrivateWindow(object sender, RoutedEventArgs args) => app.OpenWindow(profile, isPrivate: true);
-
-    private async void OpenProfile(object sender, RoutedEventArgs args)
+    void Message(Tab tab, CoreWebView2WebMessageReceivedEventArgs e)
     {
-        try
-        {
-            var profiles = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch, Header = "Browser profile" };
-            foreach (var choice in app.Profiles.List())
-                profiles.Items.Add(new ComboBoxItem { Content = choice.Name, Tag = choice });
-            profiles.SelectedIndex = 0;
-
-            var dialog = new ContentDialog
-            {
-                XamlRoot = Tabs.XamlRoot, Title = "Open browser profile", Content = profiles,
-                PrimaryButtonText = "Open", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary,
-            };
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary &&
-                profiles.SelectedItem is ComboBoxItem { Tag: BrowserProfile choiceProfile })
-                app.OpenWindow(choiceProfile, isPrivate, restoreSession: true);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or COMException or InvalidOperationException)
-        {
-            SelectedTab?.ShowStatus("Could not open browser profiles.");
-        }
-    }
-
-    private async void CreateProfile(object sender, RoutedEventArgs args)
-    {
-        var name = new TextBox { Header = "Profile name", MaxLength = 64 };
-        var status = new TextBlock { TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
-        var form = new StackPanel { Spacing = 8, Children = { name, status } };
-        var dialog = new ContentDialog
-        {
-            XamlRoot = Tabs.XamlRoot, Title = "Create browser profile", Content = form,
-            PrimaryButtonText = "Create", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Primary,
-        };
-
-        BrowserProfile? created = null;
-        dialog.PrimaryButtonClick += (_, click) =>
+        string data;
+        try { data = e.TryGetWebMessageAsString(); } catch (ArgumentException) { return; }
+        var parts = data.Split('\n', 2);
+        var body = parts.Length > 1 ? parts[1] : "";
+        if (parts[0] == "tap")
         {
             try
             {
-                created = app.Profiles.Create(name.Text);
-            }
-            catch (Exception error) when (error is ArgumentException or InvalidOperationException or IOException or UnauthorizedAccessException)
-            {
-                status.Text = error is ArgumentException or InvalidOperationException ? error.Message : "Could not save the browser profile.";
-                status.Visibility = Visibility.Visible;
-                click.Cancel = true;
-            }
-        };
-
-        try
-        {
-            if (await dialog.ShowAsync() == ContentDialogResult.Primary && created is not null)
-                app.OpenWindow(created, isPrivate);
-        }
-        catch (Exception error) when (error is COMException or InvalidOperationException)
-        {
-            SelectedTab?.ShowStatus("Could not open the profile editor.");
-        }
-    }
-
-    private void AddTabClicked(TabView sender, object args) => AddTab();
-    private void SelectionChanged(object sender, SelectionChangedEventArgs args)
-    {
-        foreach (var removed in args.RemovedItems)
-        {
-            if (removed is BrowserTab tab) CloseDownloads(tab);
-        }
-        if (SelectedTab is { IsPopup: false } regular) lastSelectedRegularTab = regular;
-        RefreshToolbar();
-    }
-
-    private void GoBack(object sender, RoutedEventArgs args)
-    {
-        if (SelectedTab?.Core is { CanGoBack: true } core) core.GoBack();
-    }
-
-    private void GoForward(object sender, RoutedEventArgs args)
-    {
-        if (SelectedTab?.Core is { CanGoForward: true } core) core.GoForward();
-    }
-
-    private void ReloadPage(object sender, RoutedEventArgs args) => SelectedTab?.Core?.Reload();
-
-    private void TabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args)
-    {
-        if (args.Tab is BrowserTab tab) CloseTab(tab);
-    }
-
-    private void CloseTab(BrowserTab tab)
-    {
-        if (tab.Closed || !Tabs.TabItems.Contains(tab)) return;
-        if (!tab.IsPopup && !closingForHistory && history is { } profileHistory)
-            _ = RememberClosedTabAsync(profileHistory, tab.SessionAddress);
-        if (Tabs.TabItems.Count == 1) AddTab();
-        Tabs.TabItems.Remove(tab);
-        tab.Close();
-    }
-
-    private static async Task RememberClosedTabAsync(BrowserHistory profileHistory, string? address)
-    {
-        try
-        {
-            await profileHistory.RecordClosedTabAsync(address, DateTimeOffset.UtcNow);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or JsonException)
-        {
-            System.Diagnostics.Debug.WriteLine("Could not save this closed tab.");
-        }
-    }
-
-    private void ReopenClosedTabClicked(object sender, RoutedEventArgs args) => RequestReopenClosedTab();
-
-    private void ReopenClosedTabInvoked(KeyboardAccelerator sender, KeyboardAcceleratorInvokedEventArgs args) =>
-        args.Handled = RequestReopenClosedTab();
-
-    private bool RequestReopenClosedTab()
-    {
-        if (history is not { } profileHistory || closingForHistory) return false;
-        reopeningClosedTab = ReopenClosedTabAsync(profileHistory, reopeningClosedTab);
-        return true;
-    }
-
-    private async Task ReopenClosedTabAsync(BrowserHistory profileHistory, Task? previous)
-    {
-        try
-        {
-            if (previous is not null) await previous;
-            if (await profileHistory.TakeClosedTabAsync() is { } address)
-                AddTab(initialAddress: address);
-            else
-                SelectedTab?.ShowStatus("No closed web tabs in this profile.", InfoBarSeverity.Informational);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException or JsonException or
-            COMException or InvalidOperationException)
-        {
-            SelectedTab?.ShowStatus("Could not reopen a closed tab.");
-        }
-    }
-
-    private sealed class BrowserTab : TabViewItem
-    {
-        private readonly MenuFlyoutItem muteItem = new() { Text = "Mute tab", IsEnabled = false };
-        private readonly InfoBar status = new() { IsClosable = true, Severity = InfoBarSeverity.Warning };
-        private readonly Grid content = new();
-        private ScrollViewer? startPage;
-
-        internal WebView2 View { get; } = new();
-        internal TextBox? StartPageAddress { get; private set; }
-        internal ContentControl? StartPageShortcuts { get; private set; }
-        internal TaskCompletionSource<CoreWebView2?> Initialization { get; } =
-            new(TaskCreationOptions.RunContinuationsAsynchronously);
-        internal CoreWebView2? Core { get; set; }
-        internal bool IsPopup { get; }
-        internal string? SessionAddress { get; set; }
-        internal SitePermissionDocument? PermissionDocument { get; set; }
-        internal SiteConnectionDocument? ConnectionDocument { get; set; }
-        internal bool Started { get; set; }
-        internal bool Closed { get; private set; }
-
-        internal BrowserTab(bool isPopup, Uri? initialAddress)
-        {
-            IsPopup = isPopup;
-            SessionAddress = BrowserAddress.SessionAddress(initialAddress?.OriginalString);
-            Header = initialAddress?.Host ?? "New tab";
-            var tabMenu = new MenuFlyout { Items = { muteItem } };
-            if (!isPopup)
-            {
-                var copyLink = new MenuFlyoutItem { Text = "Copy clean page link" };
-                copyLink.Click += CopyCleanPageLink;
-                tabMenu.Opening += (_, _) => copyLink.IsEnabled = !Closed && Core is not null && StartPageAddress is null;
-                tabMenu.Items.Add(copyLink);
-            }
-            ContextFlyout = tabMenu;
-            muteItem.Click += ToggleMute;
-            content.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            content.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            Grid.SetRow(View, 1);
-            content.Children.Add(status);
-            content.Children.Add(View);
-            Content = content;
-        }
-
-        private void CopyCleanPageLink(object sender, RoutedEventArgs args)
-        {
-            if (Closed || IsPopup || Core is not { } core) return;
-            try
-            {
-                var source = core.Source;
-                if (BrowserAddress.CleanPageLink(source) is not { } cleanLink) return;
-                var content = new DataPackage();
-                content.SetText(cleanLink);
-                var options = new ClipboardContentOptions { IsAllowedInHistory = false, IsRoamable = false };
-                if (!Clipboard.SetContentWithOptions(content, options))
+                using var json = JsonDocument.Parse(body);
+                var root = json.RootElement;
+                if (root.TryGetProperty("popup", out var popup))
                 {
-                    ShowStatus("Could not copy the page link.");
+                    if (tab == current) Show(L("Popup blockiert", "Popup blocked"), WebUrl(popup.GetString()));
                     return;
                 }
-                ShowStatus(cleanLink == source ? "Page link copied." : "Clean page link copied.", InfoBarSeverity.Informational);
+                tab.Tapped = WebUrl(root.GetProperty("url").GetString());
+                tab.TappedForm = root.TryGetProperty("form", out var form) && form.ValueKind == JsonValueKind.True;
+                tab.TappedAt = Environment.TickCount64;
             }
-            catch (Exception error) when (error is COMException or InvalidOperationException or UnauthorizedAccessException)
+            catch (Exception ex) when (ex is JsonException or KeyNotFoundException or InvalidOperationException) { }
+            return;
+        }
+        // privacy.js and autoconsent.js report here. Pages can post too: both only show a notice.
+        if (parts[0] != "privacy" || tab != current) return;
+        var report = body.Split('\n', 2);
+        var text = report.Length > 1 ? report[1] : "";
+        if (report[0] == "clipboard" && text.Trim().Length > 0)
+        {
+            Show(L("Seite hat den kopierten Text verändert", "Page changed the copied text"), L("Original kopieren", "Copy original"), () =>
             {
-                ShowStatus("Could not copy the page link.");
-            }
+                var package = new DataPackage();
+                package.SetText(text.Length > 100_000 ? text[..100_000] : text);
+                Clipboard.SetContent(package);
+                Show(L("Original kopiert", "Original copied"));
+            }, lasting: true);
+        }
+        else if (report[0] == "cookies" && tab.Address is { } page && cookieNotices.Add(Site(page)))
+            Show(L("Cookie-Banner abgelehnt", "Cookie banner rejected"));
+    }
+
+    // Questions
+
+    async Task<bool> Ask(string title, object content, string yes, string no)
+    {
+        var dialog = new ContentDialog
+        {
+            Title = title, Content = content, PrimaryButtonText = yes, CloseButtonText = no,
+            DefaultButton = ContentDialogButton.Close, XamlRoot = Content.XamlRoot,
+        };
+        try { return await dialog.ShowAsync() == ContentDialogResult.Primary; }
+        catch (Exception) { return false; }   // another dialog is open
+    }
+
+    /// <summary>As in Chrome: a warning with the reason for the page itself; images and scripts with bad certificates stay out.</summary>
+    async void CertificateError(Tab tab, CoreWebView2ServerCertificateErrorDetectedEventArgs e)
+    {
+        var deferral = e.GetDeferral();
+        var url = WebUrl(e.RequestUri);
+        if (url != null && tab.UpgradedFrom is { } upgraded && Host(url) == Host(upgraded))
+        {
+            e.Action = CoreWebView2ServerCertificateErrorAction.Cancel;
+            deferral.Complete();
+            HttpsFailed(tab);
+            return;
+        }
+        if (tab != current || url == null || tab.Requested is not { } page || Host(url) != Host(page))
+        {
+            e.Action = CoreWebView2ServerCertificateErrorAction.Cancel;
+            deferral.Complete();
+            return;
+        }
+        var reason = e.ErrorStatus switch
+        {
+            CoreWebView2WebErrorStatus.CertificateExpired => L("Das Zertifikat ist abgelaufen.", "The certificate has expired."),
+            CoreWebView2WebErrorStatus.CertificateCommonNameIsIncorrect => L("Das Zertifikat gilt für eine andere Adresse.", "The certificate is for another address."),
+            CoreWebView2WebErrorStatus.CertificateRevoked => L("Das Zertifikat wurde widerrufen.", "The certificate was revoked."),
+            _ => L("Das Zertifikat ist ungültig.", "The certificate is invalid."),
+        };
+        var proceed = await Ask(L("Verbindung nicht sicher", "Connection not secure"), Host(url) + "\n\n" + reason,
+            L("Trotzdem öffnen", "Open anyway"), L("Zurück", "Go back"));
+        e.Action = proceed && tab.Core != null ? CoreWebView2ServerCertificateErrorAction.AlwaysAllow : CoreWebView2ServerCertificateErrorAction.Default;
+        deferral.Complete();
+    }
+
+    async void Login(Tab tab, CoreWebView2BasicAuthenticationRequestedEventArgs e)
+    {
+        var deferral = e.GetDeferral();
+        var user = new TextBox { Header = L("Benutzername", "User name") };
+        var password = new PasswordBox { Header = L("Passwort", "Password") };
+        var form = new StackPanel { Spacing = 8, Children = { new TextBlock { Text = (WebUrl(e.Uri) is { } u ? Host(u) : e.Uri) + (e.Challenge.Length > 0 ? " · " + e.Challenge : ""), TextWrapping = TextWrapping.Wrap }, user, password } };
+        if (tab == current && await Ask(L("Anmelden", "Sign in"), form, L("Anmelden", "Sign in"), L("Abbrechen", "Cancel")))
+        {
+            e.Response.UserName = user.Text;
+            e.Response.Password = password.Password;
+        }
+        else e.Cancel = true;
+        deferral.Complete();
+    }
+
+    /// <summary>Asked every time: a page alone must not fill the Downloads folder.</summary>
+    async void Download(Tab tab, CoreWebView2DownloadStartingEventArgs e)
+    {
+        var deferral = e.GetDeferral();
+        var name = Path.GetFileName(e.ResultFilePath);
+        var from = WebUrl(e.DownloadOperation.Uri) is { } u ? Host(u) : "";
+        e.Cancel = tab != current || !await Ask(L("Datei laden?", "Download file?"), name + "\n" + from, L("Laden", "Download"), L("Abbrechen", "Cancel"));
+        deferral.Complete();
+    }
+
+    // Window chrome
+
+    void Show(string text, Uri? offer = null, bool lasting = false) =>
+        Show(text, offer == null ? null : L("Öffnen", "Open"), offer == null ? null : () => { if (current != null) Load(current, offer); }, lasting);
+
+    void Show(string text, string? label, Action? action, bool lasting = false)
+    {
+        Notice.Message = text;
+        noticeAction = action;
+        NoticeAction.Content = label;
+        NoticeAction.Visibility = action == null ? Visibility.Collapsed : Visibility.Visible;
+        Notice.IsOpen = true;
+        noticeTimer.Stop();
+        if (!lasting) noticeTimer.Start();
+    }
+
+    void NoticeAction_Click(object sender, RoutedEventArgs e)
+    {
+        Notice.IsOpen = false;
+        noticeAction?.Invoke();
+    }
+
+    void UpdateChrome()
+    {
+        var tab = current;
+        if (tab == null) return;
+        var core = tab.Core;
+        BackButton.IsEnabled = core?.CanGoBack == true;
+        ForwardButton.IsEnabled = core?.CanGoForward == true;
+        var url = WebUrl(core?.Source) ?? tab.Requested;
+        if (!editing) Address.Text = url?.AbsoluteUri ?? "";
+        StarIcon.Glyph = url != null && library.IsBookmarked(url) ? "" : "";
+        var filtered = Filtered(url);
+        ShieldIcon.Opacity = filtered ? 1 : 0.4;
+        BlockedText.Text = filtered && tab.Blocked > 0 ? tab.Blocked.ToString() : "";
+        ToolTipService.SetToolTip(ShieldButton, blocker.Status);
+    }
+
+    void Back_Click(object sender, RoutedEventArgs e) => current?.Core?.GoBack();
+    void Forward_Click(object sender, RoutedEventArgs e) => current?.Core?.GoForward();
+    void Reload_Click(object sender, RoutedEventArgs e) => current?.Core?.Reload();
+
+    void Star_Click(object sender, RoutedEventArgs e)
+    {
+        if (current?.Address is not { } url) return;
+        var added = library.ToggleBookmark(url, current.Core?.DocumentTitle ?? "");
+        Show(added ? L("Lesezeichen gesetzt", "Bookmarked") : L("Lesezeichen entfernt", "Bookmark removed"));
+        UpdateChrome();
+        ShowBookmarks();
+        _ = FetchIcons();
+    }
+
+    void Shield_Opening(object sender, object e)
+    {
+        var url = current?.Address;
+        ShieldStatus.Text = blocker.Status + (current?.Blocked > 0 ? "\n" + L("Auf dieser Seite blockiert: ", "Blocked on this page: ") + current.Blocked : "");
+        ShieldSwitch.Header = url == null ? L("Werbeblocker", "Ad blocker") : L("Werbeblocker auf ", "Ad blocker on ") + Site(url);
+        ShieldSwitch.IsEnabled = url != null;
+        ShieldSwitch.IsOn = Filtered(url);
+    }
+
+    void ShieldSwitch_Toggled(object sender, RoutedEventArgs e)
+    {
+        if (current?.Address is not { } url || ShieldSwitch.IsOn == Filtered(url)) return;
+        if (ShieldSwitch.IsOn) settings.UnfilteredSites.Remove(Site(url)); else settings.UnfilteredSites.Add(Site(url));
+        settings.Save();
+        Load(current, url);
+    }
+
+    void Address_GotFocus(object sender, RoutedEventArgs e) => editing = true;
+
+    void Address_LostFocus(object sender, RoutedEventArgs e)
+    {
+        editing = false;
+        UpdateChrome();
+    }
+
+    void Address_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput) return;
+        sender.ItemsSource = library.Suggest(sender.Text).Select(p => new Suggestion(p)).ToList();
+    }
+
+    sealed record Suggestion(Page Page)
+    {
+        public override string ToString() => Page.Title.Length > 0 ? Page.Title + "  ·  " + Page.Url : Page.Url;
+    }
+
+    void Address_QuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
+    {
+        sender.ItemsSource = null;
+        editing = false;
+        Open(args.ChosenSuggestion is Suggestion s ? s.Page.Url : args.QueryText);
+    }
+
+    void Menu_Opening(object sender, object e)
+    {
+        Menu.Items.Clear();
+        MenuFlyoutItem Item(string text, string? glyph, Action action, string? keys = null)
+        {
+            var item = new MenuFlyoutItem { Text = text, KeyboardAcceleratorTextOverride = keys };
+            if (glyph != null) item.Icon = new FontIcon { Glyph = glyph };
+            item.Click += (_, _) => action();
+            return item;
+        }
+        ToggleMenuFlyoutItem Toggle(string text, bool on, Action<bool> set)
+        {
+            var item = new ToggleMenuFlyoutItem { Text = text, IsChecked = on };
+            item.Click += (_, _) =>
+            {
+                set(item.IsChecked);
+                settings.Save();
+                current?.Core?.Reload();
+            };
+            return item;
+        }
+        MenuFlyoutSubItem Pages(string text, string glyph, IEnumerable<Page> pages)
+        {
+            var sub = new MenuFlyoutSubItem { Text = text, Icon = new FontIcon { Glyph = glyph } };
+            foreach (var page in pages.Take(30))
+                sub.Items.Add(Item(page.Title.Length > 0 ? page.Title : page.Url, null, () => Open(page.Url)));
+            if (sub.Items.Count == 0) sub.Items.Add(new MenuFlyoutItem { Text = L("Leer", "Empty"), IsEnabled = false });
+            return sub;
         }
 
-        internal void ObserveAudio(CoreWebView2 core)
+        Menu.Items.Add(Item(L("Neuer Tab", "New tab"), "", () => NewTab(null), "Strg+T"));
+        Menu.Items.Add(Item(L("Neuer privater Tab", "New private tab"), "", () => NewTab(null, isPrivate: true), "Strg+Umschalt+N"));
+        if (closed.Count > 0) Menu.Items.Add(Item(L("Geschlossenen Tab öffnen", "Reopen closed tab"), "", Reopen, "Strg+Umschalt+T"));
+        Menu.Items.Add(new MenuFlyoutSeparator());
+        Menu.Items.Add(Pages(L("Lesezeichen", "Bookmarks"), "", library.Bookmarks));
+        var history = Pages(L("Verlauf", "History"), "", library.History);
+        if (library.History.Count > 0)
+        {
+            history.Items.Add(new MenuFlyoutSeparator());
+            history.Items.Add(Item(L("Verlauf löschen", "Clear history"), "", library.ClearHistory));
+        }
+        Menu.Items.Add(history);
+        Menu.Items.Add(new MenuFlyoutSeparator());
+        var engines = new MenuFlyoutSubItem { Text = L("Suchmaschine", "Search engine"), Icon = new FontIcon { Glyph = "" } };
+        for (var i = 0; i < SearchEngines.Length; i++)
+        {
+            var index = i;
+            var item = new RadioMenuFlyoutItem { Text = SearchEngines[i].Name, GroupName = "engine", IsChecked = settings.Engine == i };
+            item.Click += (_, _) => { settings.Engine = index; settings.Save(); };
+            engines.Items.Add(item);
+        }
+        Menu.Items.Add(engines);
+        Menu.Items.Add(Toggle(L("Cookie-Banner ablehnen", "Reject cookie banners"), settings.RejectCookies, on => settings.RejectCookies = on));
+        Menu.Items.Add(Toggle(L("Nur HTTPS", "HTTPS only"), settings.HttpsOnly, on => settings.HttpsOnly = on));
+        Menu.Items.Add(Toggle(L("Dunkle Seiten", "Dark pages"), settings.DarkPages, on => settings.DarkPages = on));
+        var bar = new ToggleMenuFlyoutItem { Text = L("Lesezeichenleiste", "Bookmarks bar"), IsChecked = settings.BookmarkBar, KeyboardAcceleratorTextOverride = "Strg+Umschalt+B" };
+        bar.Click += (_, _) => ToggleBookmarkBar();
+        Menu.Items.Add(bar);
+        var gpu = new ToggleMenuFlyoutItem { Text = L("Hardwarebeschleunigung", "Hardware acceleration"), IsChecked = settings.HardwareAcceleration };
+        gpu.Click += (_, _) =>
+        {
+            settings.HardwareAcceleration = gpu.IsChecked;
+            settings.Save();
+            Show(L("Gilt nach dem nächsten Start von PouBrowser", "Takes effect when PouBrowser starts again"), lasting: true);
+        };
+        Menu.Items.Add(gpu);
+        if (current?.Core is { } core)
+        {
+            var mute = new ToggleMenuFlyoutItem { Text = L("Tab stumm", "Mute tab"), IsChecked = core.IsMuted };
+            mute.Click += (_, _) => core.IsMuted = mute.IsChecked;
+            Menu.Items.Add(mute);
+        }
+        Menu.Items.Add(new MenuFlyoutSeparator());
+        Menu.Items.Add(Item(L("Filterlisten aktualisieren", "Update filter lists"), "", () => _ = blocker.Refresh(force: true)));
+        if (current is { Core: not null } front) Menu.Items.Add(Item(L("Bild im Bild", "Picture in picture"), "", () => StartPip(front)));
+        Menu.Items.Add(Item(L("Entwicklertools", "Developer tools"), "", () => current?.Core?.OpenDevToolsWindow(), "F12"));
+    }
+
+    void Reopen()
+    {
+        if (closed.Count == 0) return;
+        var (url, isPrivate) = closed.Pop();
+        if (WebUrl(url) is { } address) NewTab(address, isPrivate);
+    }
+
+    void AddShortcuts()
+    {
+        void Add(VirtualKey key, VirtualKeyModifiers modifiers, Action action)
+        {
+            var accelerator = new KeyboardAccelerator { Key = key, Modifiers = modifiers };
+            accelerator.Invoked += (_, args) => { args.Handled = true; action(); };
+            Root.KeyboardAccelerators.Add(accelerator);
+        }
+        const VirtualKeyModifiers ctrl = VirtualKeyModifiers.Control, shift = VirtualKeyModifiers.Shift;
+        Add(VirtualKey.T, ctrl, () => NewTab(null));
+        Add(VirtualKey.N, ctrl | shift, () => NewTab(null, isPrivate: true));
+        Add(VirtualKey.T, ctrl | shift, Reopen);
+        Add(VirtualKey.W, ctrl, () => { if (current != null) Close(current); });
+        Add(VirtualKey.L, ctrl, () => { Address.Focus(FocusState.Keyboard); });
+        Add(VirtualKey.D, ctrl, () => Star_Click(this, new RoutedEventArgs()));
+        Add(VirtualKey.B, ctrl | shift, ToggleBookmarkBar);
+        Add(VirtualKey.Tab, ctrl, () => Step(1));
+        Add(VirtualKey.Tab, ctrl | shift, () => Step(-1));
+        Root.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
+    }
+
+    void ToggleBookmarkBar()
+    {
+        settings.BookmarkBar = !settings.BookmarkBar;
+        settings.Save();
+        ShowBookmarks();
+    }
+
+    /// <summary>The bookmarks bar under the address bar: click opens here, Ctrl or middle click in a new tab.</summary>
+    void ShowBookmarks()
+    {
+        BookmarkBar.PrimaryCommands.Clear();
+        BookmarkBar.Visibility = settings.BookmarkBar && library.Bookmarks.Count > 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (BookmarkBar.Visibility == Visibility.Collapsed) return;
+        // Oldest first, as in Chrome: a new bookmark goes to the end of the bar.
+        foreach (var page in Enumerable.Reverse(library.Bookmarks))
+        {
+            if (WebUrl(page.Url) is not { } url) continue;
+            var title = page.Title.Length > 0 ? page.Title : url.Host;
+            var button = new AppBarButton
+            {
+                Label = title.Length > 24 ? title[..23] + "…" : title,
+                Icon = File.Exists(IconFile(url.Host)) ? new ImageIcon { Source = CachedIcon(url.Host) } : new FontIcon { Glyph = "" },
+            };
+            ToolTipService.SetToolTip(button, title + Environment.NewLine + page.Url);
+            void InNewTab() => NewTab(url, current?.Private ?? false, select: false, at: current == null ? null : tabs.IndexOf(current) + 1);
+            button.Click += (_, _) =>
+            {
+                if ((GetAsyncKeyState(0x11) & 0x8000) != 0) InNewTab();
+                else if (current != null) Load(current, url);
+            };
+            button.PointerPressed += (_, e) => { if (e.GetCurrentPoint(button).Properties.IsMiddleButtonPressed) { e.Handled = true; InNewTab(); } };
+            var menu = new MenuFlyout();
+            var open = new MenuFlyoutItem { Text = L("In neuem Tab öffnen", "Open in new tab") };
+            open.Click += (_, _) => InNewTab();
+            var remove = new MenuFlyoutItem { Text = L("Entfernen", "Remove"), Icon = new FontIcon { Glyph = "" } };
+            remove.Click += (_, _) =>
+            {
+                library.RemoveBookmark(page.Url);
+                ShowBookmarks();
+                UpdateChrome();
+            };
+            menu.Items.Add(open);
+            menu.Items.Add(remove);
+            button.ContextFlyout = menu;
+            BookmarkBar.PrimaryCommands.Add(button);
+        }
+    }
+
+    static string IconFile(string host) =>
+        Path.Combine(App.DataFolder, "icons", (host.StartsWith("www.", StringComparison.Ordinal) ? host[4..] : host) + ".img");
+
+    static BitmapImage CachedIcon(string host) =>
+        new(new Uri(IconFile(host))) { CreateOptions = BitmapCreateOptions.IgnoreImageCache, DecodePixelWidth = 32 };
+
+    async Task SaveIcon(string host, byte[] bytes)
+    {
+        var file = IconFile(host);
+        var fresh = !File.Exists(file);
+        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+        await File.WriteAllBytesAsync(file, bytes);
+        if (fresh && library.Bookmarks.Any(b => WebUrl(b.Url) is { } u && IconFile(u.Host) == file)) ShowBookmarks();
+    }
+
+    /// <summary>Bookmarks whose site was not visited since: the site's own /favicon.ico, asked once without cookies.</summary>
+    async Task FetchIcons()
+    {
+        var missing = library.Bookmarks.Select(b => WebUrl(b.Url)).OfType<Uri>()
+            .Where(u => !File.Exists(IconFile(u.Host))).DistinctBy(u => IconFile(u.Host)).ToList();
+        if (missing.Count == 0) return;
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10), MaxResponseContentBufferSize = 1024 * 1024 };
+        var found = false;
+        foreach (var url in missing)
         {
             try
             {
-                core.IsMutedChanged += (_, _) => RefreshAudioIndicator();
-                core.IsDocumentPlayingAudioChanged += (_, _) => RefreshAudioIndicator();
-                RefreshAudioIndicator();
+                using var response = await http.GetAsync("https://" + url.IdnHost + "/favicon.ico");
+                if (!response.IsSuccessStatusCode || response.Content.Headers.ContentType?.MediaType?.StartsWith("image/", StringComparison.Ordinal) != true) continue;
+                var file = IconFile(url.Host);
+                Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+                await File.WriteAllBytesAsync(file, await response.Content.ReadAsByteArrayAsync());
+                found = true;
             }
-            catch (Exception error) when (error is COMException or InvalidOperationException or NotSupportedException)
-            {
-                muteItem.IsEnabled = false;
-            }
+            catch (Exception e) when (e is HttpRequestException or TaskCanceledException or IOException) { }
         }
+        if (found) ShowBookmarks();
+    }
 
-        private void ToggleMute(object sender, RoutedEventArgs args)
-        {
-            if (Closed || Core is not { } core) return;
-            try
-            {
-                core.IsMuted = !core.IsMuted;
-                RefreshAudioIndicator();
-            }
-            catch (Exception error) when (error is COMException or InvalidOperationException or NotSupportedException)
-            {
-                ShowStatus("Could not change audio for this tab.");
-            }
-        }
+    /// <summary>PouBrowser was started again: its address opens as a tab here, else the window just comes forward.</summary>
+    public void Reopened(string commandLine)
+    {
+        var link = commandLine.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(part => WebUrl(part.Trim('"'))).LastOrDefault(u => u != null);
+        if (link != null) NewTab(link);
+        AppWindow.Show();
+        Activate();
+    }
 
-        private void RefreshAudioIndicator()
-        {
-            if (Closed || Core is not { } core) return;
-            try
-            {
-                var muted = core.IsMuted;
-                var playing = core.IsDocumentPlayingAudio;
-                muteItem.Text = muted ? "Unmute tab" : "Mute tab";
-                IconSource = muted || playing ? new SymbolIconSource { Symbol = muted ? Symbol.Mute : Symbol.Volume } : null;
-                AutomationProperties.SetHelpText(this, muted ? "Audio muted" : playing ? "Playing audio" : "");
-                muteItem.IsEnabled = true;
-            }
-            catch (Exception error) when (error is COMException or InvalidOperationException or NotSupportedException)
-            {
-                muteItem.IsEnabled = false;
-            }
-        }
-
-        internal void ShowStartPage(ScrollViewer page, TextBox address, ContentControl? shortcuts)
-        {
-            startPage = page;
-            StartPageAddress = address;
-            StartPageShortcuts = shortcuts;
-            Grid.SetRow(page, 1);
-            content.Children.Add(page);
-            View.Visibility = Visibility.Collapsed;
-        }
-
-        internal void ShowWebPage()
-        {
-            if (startPage is null) return;
-            content.Children.Remove(startPage);
-            startPage = null;
-            StartPageAddress = null;
-            StartPageShortcuts = null;
-            View.Visibility = Visibility.Visible;
-        }
-
-        internal void ShowStatus(string message, InfoBarSeverity severity = InfoBarSeverity.Warning)
-        {
-            status.Severity = severity;
-            status.Message = message;
-            status.IsOpen = message.Length > 0;
-        }
-
-        internal void Close()
-        {
-            Closed = true;
-            Initialization.TrySetResult(null);
-            Core = null;
-            View.Close();
-        }
+    void Step(int by)
+    {
+        if (current == null || tabs.Count < 2) return;
+        Tabs.SelectedItem = tabs[(tabs.IndexOf(current) + by + tabs.Count) % tabs.Count].Item;
     }
 }
