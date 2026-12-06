@@ -10,10 +10,16 @@
     <WinUISDKReferences>false</WinUISDKReferences>
     <WindowsPackageType>None</WindowsPackageType>
     <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
     <Manifest Include="$(ApplicationManifest)" />
+    <Compile Include="../PouBrowser/Blocker.cs;../PouBrowser/BrowserPolicy.cs;../PouBrowser/FilterEngine.cs;../PouBrowser/PublicSuffix.cs"
+             Link="%(Filename)%(Extension)" />
+    <Content Include="../PouBrowser/Resources/public_suffix_list.dat"
+             Link="Resources/public_suffix_list.dat" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="Microsoft.Windows.SDK.BuildTools" Version="10.0.26100.7175" />
     <PackageReference Include="Microsoft.WindowsAppSDK" Version="2.7.0" />
+    <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.4370.26" />
   </ItemGroup>
 </Project>

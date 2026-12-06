@@ -23,6 +23,10 @@ public partial class App : Application
 
     public App() => InitializeComponent();
 
+    private readonly Lazy<Blocker> requestBlocker = new(() => new Blocker(Path.Combine(DataFolder, "filters-profiles")));
+
+    internal Blocker RequestBlocker => requestBlocker.Value;
+
     internal BrowserProfiles Profiles { get; } = new(Path.Combine(DataFolder, "Profiles"));
 
     internal BrowserBookmarks BookmarksFor(BrowserProfile profile) =>
@@ -62,6 +66,7 @@ public partial class App : Application
         }
 
         launchOwner = owner;
+        _ = RefreshRequestFilterAsync();
         OpenWindow(restoreSession: true, initialAddress: message.Address, recoveredLaunch: recoveredLaunch);
         var dispatcher = Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
         await BrowserLaunchRelay.ListenAsync(name, (launch, cancellation) =>
@@ -93,6 +98,18 @@ public partial class App : Application
             })) handled.TrySetResult(false);
             return handled.Task.WaitAsync(cancellation);
         }, launchShutdown.Token);
+    }
+
+    private async Task RefreshRequestFilterAsync()
+    {
+        try
+        {
+            await RequestBlocker.Refresh();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            System.Diagnostics.Debug.WriteLine("Could not update the browser filter lists.");
+        }
     }
 
     private static Uri? StartupAddress()

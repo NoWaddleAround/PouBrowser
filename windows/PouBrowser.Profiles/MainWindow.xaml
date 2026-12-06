@@ -63,6 +63,8 @@
                             <MenuFlyoutItem Text="Open tab share…" Click="ImportSharedTabs" />
                             <MenuFlyoutItem Text="Export tabs in this window…" Click="ExportSharedTabs" />
                         </MenuFlyoutSubItem>
+                        <ToggleMenuFlyoutItem x:Name="BlockAdsInTabItem" Text="Block ads and trackers in this tab"
+                                              Click="ToggleAdBlockingInTab" />
                         <MenuFlyoutSubItem x:Name="PrivacyMenu" Text="Privacy">
                             <MenuFlyoutItem Text="Tracking prevention…" Click="OpenTrackingPrevention" />
                             <MenuFlyoutItem Text="Clear site data and cache…" Click="ClearSiteData" />

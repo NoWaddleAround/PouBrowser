@@ -52,7 +52,7 @@ sealed class Blocker
 
     const long maxBytes = 16L * 1024 * 1024;
 
-    readonly string folder = Path.Combine(App.DataFolder, "filters");
+    readonly string folder;
     readonly HttpClient client = new(new HttpClientHandler { AllowAutoRedirect = true }) { Timeout = TimeSpan.FromSeconds(40) };
     int busy;
 
@@ -64,9 +64,20 @@ sealed class Blocker
     public string Status { get; private set; } = L("Werbeblocker startet …", "Ad blocker starting …");
     public event Action? Changed;
 
-    public Blocker()
+    public Blocker(string folder)
     {
-        Ready = Task.Run(() => { if (Build() is { } built) Activate(built); });
+        this.folder = folder;
+        Ready = Task.Run(() =>
+        {
+            try
+            {
+                if (Build() is { } built) Activate(built);
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                Status = L("Gespeicherte Filterlisten nicht lesbar", "Could not read cached filter lists");
+            }
+        });
     }
 
     static string Resource(string name) => File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "Resources", name));
@@ -96,9 +107,11 @@ sealed class Blocker
     /// Whether to drop a request of <paramref name="page"/>. Rules speak about the document a request comes from:
     /// inside an embedded frame (a video player) that is the frame, which the Referer header names.
     /// </summary>
-    public bool Blocks(Uri url, Uri page, string? referer, CoreWebView2WebResourceContext context)
+    public bool Blocks(Uri url, Uri page, string? referer, CoreWebView2WebResourceContext context,
+        bool cachePage = true)
     {
-        if (Exemptions(page) is var exempt && (exempt & FilterEngine.EXEMPT_ALL) != 0) return false;
+        var exemptions = cachePage ? Exemptions(page) : engine.Exemptions(page.AbsoluteUri, Host(page));
+        if ((exemptions & FilterEngine.EXEMPT_ALL) != 0) return false;
         var from = WebUrl(referer) is { } r ? Host(r) : Host(page);
         return engine.Blocks(url.AbsoluteUri, Host(url).TrimEnd('.'), from, TypeOf(context));
     }

@@ -174,11 +174,14 @@ public sealed partial class MainWindow : Window
                     tab.ShowStatus("WebView2 did not open the requested browser profile.");
                     return;
                 }
+                await app.RequestBlocker.Ready;
+                if (tab.Closed) return;
                 Configure(tab, core);
                 if (isPopup)
                     core.WindowCloseRequested += (_, _) => CloseTab(tab);
                 else
                 {
+                    ConfigureRequestFilter(tab, core);
                     tab.Core = core;
                     tab.ObserveAudio(core);
                     if (tab.SessionAddress is { } address) core.Navigate(address);
@@ -289,6 +292,23 @@ public sealed partial class MainWindow : Window
         };
     }
 
+    private void ConfigureRequestFilter(BrowserTab tab, CoreWebView2 core)
+    {
+        core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All,
+            CoreWebView2WebResourceRequestSourceKinds.Document);
+        core.WebResourceRequested += (_, args) =>
+        {
+            if (tab.Closed || !tab.BlockAds || args.ResourceContext == CoreWebView2WebResourceContext.Document ||
+                BrowserPolicy.WebUrl(core.Source) is not { } page ||
+                BrowserPolicy.WebUrl(args.Request.Uri) is not { } url) return;
+
+            var headers = args.Request.Headers;
+            var referer = headers.Contains("Referer") ? headers.GetHeader("Referer") : null;
+            if (app.RequestBlocker.Blocks(url, page, referer, args.ResourceContext, cachePage: !isPrivate))
+                args.Response = core.Environment.CreateWebResourceResponse(null, 403, "Blocked by PouBrowser", "Cache-Control: no-store");
+        };
+    }
+
     private async Task OpenPopupAsync(BrowserTab opener, CoreWebView2NewWindowRequestedEventArgs args)
     {
         args.Handled = true;
@@ -311,6 +331,7 @@ public sealed partial class MainWindow : Window
 
             // Let WebView2 perform the original navigation and preserve the opener.
             args.NewWindow = core;
+            ConfigureRequestFilter(popup, core);
             popup.Core = core;
             popup.ObserveAudio(core);
             attached = true;
@@ -353,6 +374,8 @@ public sealed partial class MainWindow : Window
         RefreshSiteInfo();
         Go.IsEnabled = core is not null;
         DownloadsButton.IsEnabled = core is not null;
+        BlockAdsInTabItem.IsEnabled = core is not null;
+        BlockAdsInTabItem.IsChecked = SelectedTab?.BlockAds == true;
         PrivacyMenu.IsEnabled = !isPrivate && core is not null;
         FindOnPageItem.IsEnabled = core is not null;
         PrintPageItem.IsEnabled = CanPrintPage;
@@ -700,6 +723,12 @@ public sealed partial class MainWindow : Window
         if (SelectedTab?.Core is { CanGoForward: true } core) core.GoForward();
     }
 
+    private void ToggleAdBlockingInTab(object sender, RoutedEventArgs args)
+    {
+        if (SelectedTab is { Core: not null } tab)
+            tab.BlockAds = BlockAdsInTabItem.IsChecked;
+    }
+
     private void ReloadPage(object sender, RoutedEventArgs args) => SelectedTab?.Core?.Reload();
 
     private void TabCloseRequested(TabView sender, TabViewTabCloseRequestedEventArgs args)
@@ -772,6 +801,7 @@ public sealed partial class MainWindow : Window
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal CoreWebView2? Core { get; set; }
         internal bool IsPopup { get; }
+        internal bool BlockAds { get; set; } = true;
         internal string? SessionAddress { get; set; }
         internal SitePermissionDocument? PermissionDocument { get; set; }
         internal SiteConnectionDocument? ConnectionDocument { get; set; }

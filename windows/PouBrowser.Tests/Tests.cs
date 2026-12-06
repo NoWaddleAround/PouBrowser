@@ -42,6 +42,17 @@ public class FilterEngineTest
     }
 
     [Fact]
+    public void LoopbackImageRuleMatchesOnlyImageRequests()
+    {
+        const string host = "127.0.0.1";
+        const string address = "http://127.0.0.1:8765/click-icon.svg";
+        var rules = Engine("||127.0.0.1^$image");
+
+        Assert.True(rules.Blocks(address, host, host, IMAGE));
+        Assert.False(rules.Blocks(address, host, host, FRAME));
+    }
+
+    [Fact]
     public void OptionsLimitRulesToTypesAndPages()
     {
         var c = Engine(

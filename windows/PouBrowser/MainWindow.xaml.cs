@@ -56,7 +56,7 @@ public sealed partial class MainWindow : Window
     readonly List<Tab> tabs = [];
     Tab? current;
     readonly Stack<(string url, bool isPrivate)> closed = new();
-    readonly Blocker blocker = new();
+    readonly Blocker blocker = new(Path.Combine(App.DataFolder, "filters"));
     readonly Library library = new(App.DataFolder);
     readonly Settings settings = Settings.Load();
     readonly HashSet<string> cookieNotices = [];
