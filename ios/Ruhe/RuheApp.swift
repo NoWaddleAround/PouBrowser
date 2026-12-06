@@ -4,28 +4,38 @@ import SwiftUI
 
 @main
 struct RuheApp: App {
-    #if targetEnvironment(macCatalyst)
-    @UIApplicationDelegateAdaptor private var appDelegate: AppDelegate
+    #if os(macOS)
+    @State private var session = Session()
     #endif
 
     init() {
         // Background sound and picture-in-picture are only granted to apps whose audio counts as playback.
+        #if os(iOS)
         try? AVAudioSession.sharedInstance().setCategory(.playback)
+        #endif
         #if DEBUG
         let site = { Browser.site(URL(string: $0)) }
         assert(site("https://www.bbc.co.uk/news") == "bbc.co.uk")
         assert(site("https://cdn.example.com") == site("https://example.com/a"))
         assert(site("https://a.co.uk") != site("https://b.co.uk"))
-        assert(Browser.destination(for: "example.com/x").absoluteString == "https://example.com/x")
-        assert(Browser.destination(for: "http://localhost:8795/").absoluteString == "http://localhost:8795/")
-        assert(Browser.destination(for: "localhost:3000").absoluteString == "http://localhost:3000")
-        assert(Browser.destination(for: "one piece 1100", engine: SearchEngine.all[0]).host == "duckduckgo.com")
-        assert(Browser.destination(for: "a b", engine: SearchEngine.all[3]).query == "query=a%20b")
-        assert(Browser.destination(for: "https://example.com/p?id=1&fbclid=abc&utm_source=x").absoluteString == "https://example.com/p?id=1")
+        assert(Browser.destination(for: "example.com/x")?.absoluteString == "https://example.com/x")
+        assert(Browser.destination(for: "http://localhost:8795/")?.absoluteString == "http://localhost:8795/")
+        assert(Browser.destination(for: "localhost:3000")?.absoluteString == "http://localhost:3000")
+        assert(Browser.destination(for: "one piece 1100", engine: SearchEngine.all[0])?.host == "duckduckgo.com")
+        assert(Browser.destination(for: "a b", engine: SearchEngine.all[3])?.query == "query=a%20b")
+        assert(Browser.destination(for: "https://example.com/p?id=1&fbclid=abc&utm_source=x")?.absoluteString == "https://example.com/p?id=1")
+        #if os(macOS)
+        assert(Browser.destination(for: "https://m.youtube.com/watch?v=aqz-KE-bpKQ&ra=m&t=30#details")?.absoluteString
+               == "https://www.youtube.com/watch?v=aqz-KE-bpKQ&t=30#details")
+        assert(Browser.destination(for: "https://m.youtube.com.example.org/watch?v=aqz-KE-bpKQ&ra=m")?.host == "m.youtube.com.example.org")
+        assert(Browser.isDesktopYouTube(URL(string: "https://www.youtube.com/watch?v=aqz-KE-bpKQ")))
+        assert(!Browser.isDesktopYouTube(URL(string: "https://www.youtube.com.other.example/watch?v=aqz-KE-bpKQ")))
+        #endif
         // Bookmark files: Netscape HTML round trip, entities and folders.
         let parsed = BookmarkFile.parse(html: BookmarkFile.html([Library.Entry(url: URL(string: "https://a.example/?x=1&y=2")!, title: "A & <B>", date: .now)])
-                                         + "<DL><DT><H3>Ordner</H3><DL><DT><a href='x'>no</a><DT><A HREF=\"http://b.example/\" ICON=\"data:x\">B</A></DL></DL>")
+                                         + "<DL><DT><H3>Ordner</H3><DL><DT><a href='x'>no</a><DT><A HREF=\"http://b.example/\" ICON=\"data:x\">B</A></DL></DL>").entries
         assert(parsed.map(\.url.absoluteString) == ["https://a.example/?x=1&y=2", "http://b.example/"] && parsed[0].title == "A & <B>")
+        assert(parsed[0].folderPath.isEmpty && parsed[1].folderPath == ["Ordner"])
         // Sync file format, shared with Android: PBKDF2-SHA256 200,000 rounds, AES-GCM combined box.
         let syncKey = Sync.key("pou-test", Data(count: 16))
         assert(syncKey.withUnsafeBytes { Data($0) }.map { String(format: "%02x", $0) }.joined()
@@ -35,23 +45,45 @@ struct RuheApp: App {
     }
 
     var body: some Scene {
-        WindowGroup { ContentView() }
-            #if targetEnvironment(macCatalyst)
+        #if os(macOS)
+        Window("PouBrowser", id: "browser") { ContentView(session: session) }
+            .defaultSize(width: 1200, height: 800)
             .commands { BrowserTabCommands() }
-            #endif
+        WindowGroup("PouBrowser", id: "additional-browser", for: BrowserWindowRoute.self) { $route in
+            AdditionalBrowserWindow(route: route)
+        } defaultValue: {
+            BrowserWindowRoute.newWindow(in: nil)
+        }
+        .defaultSize(width: 1200, height: 800)
+        Settings { MacBrowserSettings(session: BrowserProfile.lastFocusedWindow ?? session) }
+        #else
+        WindowGroup { MobileBrowserWindow() }
+            .commands { BrowserTabCommands() }
+        #endif
     }
 }
 
-#if targetEnvironment(macCatalyst)
 private struct BrowserSessionKey: FocusedValueKey {
     typealias Value = Session
 }
+
+#if os(iOS)
+private struct ExtensionShortcutTabKey: FocusedValueKey {
+    typealias Value = Browser
+}
+#endif
 
 extension FocusedValues {
     var browserSession: Session? {
         get { self[BrowserSessionKey.self] }
         set { self[BrowserSessionKey.self] = newValue }
     }
+    #if os(iOS)
+    var extensionShortcutTab: Browser? {
+        get { self[ExtensionShortcutTabKey.self] }
+        set { self[ExtensionShortcutTabKey.self] = newValue }
+    }
+    #endif
 }
 
 private struct BrowserTabCommands: Commands {
@@ -62,48 +94,108 @@ private struct BrowserTabCommands: Commands {
     }
 
     @FocusedValue(\.browserSession) private var session
+    #if os(macOS)
+    @Environment(\.openWindow) private var openWindow
+    #else
+    @FocusedValue(\.extensionShortcutTab) private var extensionShortcutTab
+    #endif
 
     private var tab: Browser? { session?.current }
     private var hasPage: Bool { tab?.hasCommittedPage == true }
 
-    // The menu bar follows Chrome's on the Mac: Datei, Bearbeiten, Darstellung, Verlauf, Lesezeichen, Tab, Fenster.
+    @ViewBuilder private var fileActions: some View {
+        Button(L("Neuer Tab", "New Tab")) { session?.newTab(); session?.addressRequests += 1 }
+            .keyboardShortcut(BrowserMenuShortcut.newTab.binding)
+            .disabled(session == nil)
+        Button(L("Neuer privater Tab", "New Private Tab")) { session?.newPrivateTab(); session?.addressRequests += 1 }
+            .keyboardShortcut(BrowserMenuShortcut.privateTab.binding)
+            .disabled(session == nil)
+        Button(L("Geschlossenen Tab wieder öffnen", "Reopen Closed Tab")) { session?.reopenClosedTab() }
+            .keyboardShortcut(BrowserMenuShortcut.reopenTab.binding)
+            .disabled(session?.closedTabs.isEmpty != false)
+        Button(L("Adresse öffnen …", "Open Location …")) { session?.addressRequests += 1 }
+            .keyboardShortcut(BrowserMenuShortcut.openLocation.binding)
+            .disabled(session == nil)
+        Divider()
+        Button(L("Tab schließen", "Close Tab")) { if let tab { session?.close(tab) } }
+            .keyboardShortcut(BrowserMenuShortcut.closeTab.binding)
+            .disabled(tab == nil)
+        Divider()
+        Button(L("Seite sichern unter …", "Save Page As …")) { Task { await tab?.savePage() } }
+            .keyboardShortcut(BrowserMenuShortcut.savePage.binding)
+            .disabled(!hasPage)
+    }
+
+    @ViewBuilder private var pageActions: some View {
+        Button(L("Stoppen", "Stop")) { tab?.webView?.stopLoading() }
+            .keyboardShortcut(".")
+            .disabled(tab?.isLoading != true)
+        Button(L("Diese Seite neu laden", "Reload This Page")) { tab?.reload() }
+            .keyboardShortcut(BrowserMenuShortcut.reload.binding)
+            .disabled(tab?.address == nil)
+        Button(L("Neu laden erzwingen", "Force Reload This Page")) { tab?.webView?.reloadFromOrigin() }
+            .keyboardShortcut(BrowserMenuShortcut.forceReload.binding)
+            .disabled(!hasPage)
+        Divider()
+        Button(L("Originalgröße", "Actual Size")) { tab?.changeZoom(by: nil) }
+            .keyboardShortcut(BrowserMenuShortcut.actualSize.binding)
+            .disabled(!hasPage)
+        Button(L("Vergrößern", "Zoom In")) { tab?.changeZoom(by: 0.1) }
+            .keyboardShortcut("+")
+            .disabled(!hasPage)
+        Button(L("Verkleinern", "Zoom Out")) { tab?.changeZoom(by: -0.1) }
+            .keyboardShortcut("-")
+            .disabled(!hasPage)
+    }
+
     var body: some Commands {
-        // Datei. One window only (UIApplicationSupportsMultipleScenes is off in Info.plist): a second one would get its
-        // own Session and overwrite the first one's tabs and files. Groups placed next to UIKit's own do not show on
-        // Catalyst, so the tab items share this one.
-        CommandGroup(replacing: .saveItem) {
-            Button(L("Neuer Tab", "New Tab")) { session?.newTab(); session?.addressRequests += 1 }
-                .keyboardShortcut("t")
-            Button(L("Neuer privater Tab", "New Private Tab")) { session?.newPrivateTab(); session?.addressRequests += 1 }
-                .keyboardShortcut("n", modifiers: [.command, .shift])
-            Button(L("Geschlossenen Tab wieder öffnen", "Reopen Closed Tab")) { session?.reopenClosedTab() }
-                .keyboardShortcut("t", modifiers: [.command, .shift])
-                .disabled(session?.closedTabs.isEmpty != false)
-            Button(L("Adresse öffnen …", "Open Location …")) { session?.addressRequests += 1 }
-                .keyboardShortcut("l")
-            Divider()
-            Button(L("Tab schließen", "Close Tab")) { if let tab { session?.close(tab) } }
-                .keyboardShortcut("w")
-            Divider()
-            Button(L("Seite sichern unter …", "Save Page As …")) { Task { await tab?.savePage() } }
-                .keyboardShortcut("s")
-                .disabled(!hasPage)
+        #if os(macOS)
+        CommandGroup(replacing: .saveItem) { fileActions }
+        CommandGroup(replacing: .newItem) {
+            Button(L("Neues Fenster", "New Window")) {
+                openWindow(id: "additional-browser", value: BrowserWindowRoute.newWindow(in: session?.profile.id))
+            }
+            .keyboardShortcut("n")
+            Button(L("Browserprofile …", "Browser Profiles …")) { session?.showsProfiles = true }
+                .disabled(session == nil)
         }
+        #else
+        CommandMenu(L("Browser", "Browser")) { fileActions }
+        CommandMenu(L("Erweiterungskürzel", "Extension Shortcuts")) {
+            if let target = extensionShortcutTab, let session, session.current === target {
+                let extensions = session.extensions
+                ForEach(extensions.active, id: \.uniqueIdentifier) { context in
+                    ForEach(context.commands, id: \.id) { command in
+                        if let assigned = extensions.mobileShortcut(for: command, in: context) {
+                            Button("\(Extensions.name(of: context)) · \(Extensions.title(of: command))") {
+                                guard extensionShortcutTab === target else { return }
+                                extensions.runMobileShortcut(assigned, command: command, in: context, for: target)
+                            }
+                            .keyboardShortcut(assigned.binding)
+                        }
+                    }
+                }
+            }
+        }
+        #endif
         CommandGroup(replacing: .printItem) {
             Button(L("Drucken …", "Print …")) { tab?.printPage() }
-                .keyboardShortcut("p")
+                .keyboardShortcut(BrowserMenuShortcut.printPage.binding)
                 .disabled(!hasPage)
         }
         CommandGroup(after: .pasteboard) {
             Divider()
             Button(L("Suchen …", "Find …")) { tab?.find() }
-                .keyboardShortcut("f")
+                .keyboardShortcut(BrowserMenuShortcut.find.binding)
+                .disabled(!hasPage)
             Button(L("Weitersuchen", "Find Next")) { tab?.find(.forward) }
-                .keyboardShortcut("g")
+                .keyboardShortcut(BrowserMenuShortcut.findNext.binding)
+                .disabled(!hasPage)
             Button(L("Rückwärts suchen", "Find Previous")) { tab?.find(.backward) }
-                .keyboardShortcut("g", modifiers: [.command, .shift])
+                .keyboardShortcut(BrowserMenuShortcut.findPrevious.binding)
+                .disabled(!hasPage)
         }
-        // Darstellung
+        #if os(macOS)
         CommandGroup(after: .toolbar) {
             Button(session?.showsBookmarksBar == true ? L("Lesezeichenleiste ausblenden", "Hide Bookmarks Bar") : L("Lesezeichenleiste einblenden", "Show Bookmarks Bar")) {
                 session?.showsBookmarksBar.toggle()
@@ -118,23 +210,11 @@ private struct BrowserTabCommands: Commands {
             }
             .keyboardShortcut("\\")
             Divider()
-            Button(L("Stoppen", "Stop")) { tab?.webView?.stopLoading() }
-                .keyboardShortcut(".")
-                .disabled(tab?.isLoading != true)
-            Button(L("Diese Seite neu laden", "Reload This Page")) { tab?.reload() }
-                .keyboardShortcut("r")
-                .disabled(tab?.address == nil)
-            Button(L("Neu laden erzwingen", "Force Reload This Page")) { tab?.webView?.reloadFromOrigin() }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(!hasPage)
-            Divider()
-            Button(L("Originalgröße", "Actual Size")) { tab?.changeZoom(by: nil) }
-                .keyboardShortcut("0")
-            Button(L("Vergrößern", "Zoom In")) { tab?.changeZoom(by: 0.1) }
-                .keyboardShortcut("+")
-            Button(L("Verkleinern", "Zoom Out")) { tab?.changeZoom(by: -0.1) }
-                .keyboardShortcut("-")
+            pageActions
         }
+        #else
+        CommandMenu(L("Darstellung", "View")) { pageActions }
+        #endif
         CommandMenu(L("Verlauf", "History")) {
             Button(L("Zurück", "Back")) { tab?.webView?.goBack() }
                 .keyboardShortcut("[")
@@ -142,11 +222,12 @@ private struct BrowserTabCommands: Commands {
             Button(L("Vorwärts", "Forward")) { tab?.webView?.goForward() }
                 .keyboardShortcut("]")
                 .disabled(tab?.canGoForward != true)
+            #if os(macOS)
             Divider()
             Section(L("Kürzlich geschlossen", "Recently Closed")) {
-                ForEach(Array((session?.closedTabs ?? []).suffix(8).reversed().enumerated()), id: \.offset) { index, closed in
-                    Button(Self.unique(closed.title?.isEmpty == false ? closed.title! : closed.url.absoluteString, index)) {
-                        _ = session?.openInNewTab(closed.url)
+                ForEach(Array((session?.closedTabs ?? []).reversed().enumerated()), id: \.offset) { index, closed in
+                    Button(Self.unique(closed.label, index)) {
+                        session?.reopenClosedTab(id: closed.id)
                     }
                 }
             }
@@ -155,42 +236,54 @@ private struct BrowserTabCommands: Commands {
                     Button(Self.unique(entry.title, 10 + index)) { tab?.open(entry.url) }
                 }
             }
+            #endif
             Divider()
             Button(L("Gesamtverlauf anzeigen", "Show Full History")) { session?.openLibrary(.history) }
-                .keyboardShortcut("y")
+                .keyboardShortcut(BrowserMenuShortcut.history.binding)
+                .disabled(session == nil)
             // Chrome has it under Fenster; Catalyst cannot add to that menu.
             Button(L("Downloads", "Downloads")) { session?.showsDownloads = true }
+                #if os(macOS)
                 .keyboardShortcut("l", modifiers: [.command, .option])
+                #else
+                .keyboardShortcut(BrowserMenuShortcut.mobileDownloads.binding)
+                #endif
+                .disabled(session == nil)
         }
         CommandMenu(L("Lesezeichen", "Bookmarks")) {
             Button(L("Lesezeichenmanager öffnen", "Bookmark Manager")) { session?.showsLibrary = true }
-                .keyboardShortcut("b", modifiers: [.command, .option])
+                .keyboardShortcut(BrowserMenuShortcut.bookmarks.binding)
+                .disabled(session == nil)
+            #if os(macOS)
             Button(session?.library.isBookmarked(tab?.address) == true ? L("Lesezeichen entfernen", "Remove Bookmark") : L("Lesezeichen für diesen Tab erstellen", "Bookmark This Tab")) {
                 if let tab, let url = tab.address { session?.library.toggleBookmark(url, title: tab.label) }
             }
-            .keyboardShortcut("d")
+            .keyboardShortcut(BrowserMenuShortcut.bookmarkTab.binding)
             .disabled(tab?.address == nil)
-            Button(L("Alle Tabs als Lesezeichen speichern", "Bookmark All Tabs")) {
-                if let added = session?.bookmarkAllTabs() { tab?.show(L("\(added) Lesezeichen hinzugefügt", "\(added) bookmarks added"), symbol: "star.fill") }
-            }
-            .keyboardShortcut("d", modifiers: [.command, .shift])
-            Menu(L("Lesezeichen importieren", "Import Bookmarks")) {
-                ForEach(BookmarkFile.chromiumFiles, id: \.name) { source in
-                    Button(L("Aus \(source.name)", "From \(source.name)")) {
-                        let found = BookmarkFile.chromium(source.file)
-                        let added = session?.library.importBookmarks(found) ?? 0
-                        tab?.show(found.isEmpty ? L("Keine Lesezeichen von \(source.name) lesbar. Dort als HTML exportieren und hier über „HTML-Datei …“ laden.",
-                                                    "No \(source.name) bookmarks readable. Export them there as HTML and load that via “HTML File …”.")
-                                  : L("\(added) Lesezeichen aus \(source.name) übernommen", "\(added) bookmarks taken from \(source.name)"),
-                                  symbol: "star.fill")
-                    }
+            #else
+            Button(L("Lesezeichen für diesen Tab erstellen", "Bookmark This Tab")) {
+                if let tab, let url = tab.address, let library = session?.library, !library.isBookmarked(url) {
+                    library.toggleBookmark(url, title: tab.label)
                 }
-                Button(L("HTML-Datei …", "HTML File …")) { session?.openLibrary(.importFile) }
             }
+            .keyboardShortcut(BrowserMenuShortcut.bookmarkTab.binding)
+            .disabled(tab?.address == nil || session?.library.isBookmarked(tab?.address) == true)
+            #endif
+            Button(L("Alle Tabs als Lesezeichen speichern", "Bookmark All Tabs")) {
+                if let added = session?.bookmarkAllTabs() {
+                    tab?.show(L("\(added) Lesezeichen hinzugefügt", "\(added) bookmarks added"), symbol: "star.fill")
+                } else {
+                    tab?.show(L("Die Lesezeichen konnten nicht gespeichert werden.", "The bookmarks could not be saved."))
+                }
+            }
+            .keyboardShortcut(BrowserMenuShortcut.bookmarkAllTabs.binding)
+            Button(L("Lesezeichen aus Datei importieren …", "Import Bookmarks from File …")) { session?.openLibrary(.importFile) }
+            #if os(macOS)
             Divider()
             ForEach(Array((session?.library.bookmarks ?? []).prefix(20).enumerated()), id: \.offset) { index, entry in
                 Button(Self.unique(entry.title, 20 + index)) { tab?.open(entry.url) }
             }
+            #endif
         }
         CommandMenu(L("Tab", "Tab")) {
             Button(L("Nächster Tab", "Next Tab")) { session?.selectAdjacentTab(by: 1) }
@@ -206,6 +299,7 @@ private struct BrowserTabCommands: Commands {
             Button(L("Vorheriger Tab (⌃⇧⇥)", "Previous Tab (⌃⇧⇥)")) { session?.selectAdjacentTab(by: -1) }
                 .keyboardShortcut(.tab, modifiers: [.control, .shift])
                 .disabled((session?.tabs.count ?? 0) < 2)
+            #if os(macOS)
             Divider()
             // One button for both, so ⌃⌘S is registered once. The tab to the right joins, or the one to the left
             // at the end of the row.
@@ -229,6 +323,13 @@ private struct BrowserTabCommands: Commands {
             Button(tab?.isPinned == true ? L("Tab loslösen", "Unpin Tab") : L("Tab anpinnen", "Pin Tab")) {
                 if let tab { session?.setPinned(tab, !tab.isPinned) }
             }
+            .disabled(tab.flatMap { session?.canPin($0) } != true)
+            Button(L("Tab nach links verschieben", "Move Tab Left")) { moveTab(by: -1) }
+                .keyboardShortcut(.leftArrow, modifiers: [.command, .option, .shift])
+                .disabled(tab.flatMap { session?.adjacentTab(to: $0, by: -1) } == nil)
+            Button(L("Tab nach rechts verschieben", "Move Tab Right")) { moveTab(by: 1) }
+                .keyboardShortcut(.rightArrow, modifiers: [.command, .option, .shift])
+                .disabled(tab.flatMap { session?.adjacentTab(to: $0, by: 1) } == nil)
             Divider()
             Button(L("Andere Tabs schließen", "Close Other Tabs")) {
                 session?.tabs.filter { $0 !== tab && !$0.isPinned }.forEach { session?.close($0) }
@@ -238,9 +339,11 @@ private struct BrowserTabCommands: Commands {
                 if let tabs = session?.tabs, let index = tabs.firstIndex(where: { $0 === tab }) { tabs[(index + 1)...].filter { !$0.isPinned }.forEach { session?.close($0) } }
             }
             .disabled(session?.tabs.last === tab)
+            #endif
             Divider()
             Button(L("Tabs suchen …", "Search Tabs …")) { session?.showsTabSearch = true }
-                .keyboardShortcut("a", modifiers: [.command, .shift])
+                .keyboardShortcut(BrowserMenuShortcut.searchTabs.binding)
+                .disabled(session == nil)
             Divider()
             // ⌘1 to ⌘8 pick that tab, ⌘9 the last one, as in Chrome.
             ForEach(1..<10) { number in
@@ -249,33 +352,41 @@ private struct BrowserTabCommands: Commands {
                     if number == 9 { session?.select(tabs[tabs.count - 1]) } else if number <= tabs.count { session?.select(tabs[number - 1]) }
                 }
                 .keyboardShortcut(KeyEquivalent(Character(String(number))), modifiers: .command)
+                .disabled((session?.tabs.count ?? 0) < (number == 9 ? 1 : number))
             }
         }
         CommandMenu(L("Entwickler", "Developer")) {
             Button(session?.devTools == nil ? L("Entwicklertools", "Developer Tools") : L("Entwicklertools schließen", "Close Developer Tools")) {
                 session?.devTools = session?.devTools == nil ? .console : nil
             }
-            .keyboardShortcut("i", modifiers: [.command, .option])
+            .keyboardShortcut(BrowserMenuShortcut.developer.binding)
+            .disabled(!hasPage && session?.devTools == nil)
             Button(L("Element untersuchen", "Inspect Element")) {
-                session?.devTools = .console
-                if let tab { Task { await tab.inspectElement() } }
+                session?.devTools = .elements
+                tab?.inspectElement()
             }
-            .keyboardShortcut("c", modifiers: [.command, .option])
+            .keyboardShortcut(BrowserMenuShortcut.inspect.binding)
+            .disabled(!hasPage)
             Button(L("JavaScript-Konsole", "JavaScript Console")) { session?.devTools = .console }
-                .keyboardShortcut("j", modifiers: [.command, .option])
+                .keyboardShortcut(BrowserMenuShortcut.console.binding)
+                .disabled(!hasPage)
             Button(L("Netzwerk", "Network")) { session?.devTools = .network }
+            Button(tab?.allowsExternalInspection == true ? L("Web Inspector trennen", "Disconnect Web Inspector")
+                   : L("Web Inspector für diesen Tab freigeben", "Allow Web Inspector for This Tab")) {
+                if let tab { tab.setExternalInspection(!tab.allowsExternalInspection) }
+            }
+            .disabled(!hasPage || tab?.isPrivate == true || tab?.isTemporaryPopup == true)
             Divider()
             Button(L("Seitenquelltext anzeigen", "View Page Source")) { session?.showSource() }
-                .keyboardShortcut("u", modifiers: [.command, .option])
+                .keyboardShortcut(BrowserMenuShortcut.viewSource.binding)
+                .disabled(!hasPage)
         }
     }
-}
 
-/// Takes out UIKit's document items (Duplizieren, Bewegen, Umbenennen), which every Mac app gets but a browser does not use.
-final class AppDelegate: UIResponder, UIApplicationDelegate {
-    override func buildMenu(with builder: UIMenuBuilder) {
-        super.buildMenu(with: builder)
-        builder.remove(menu: .document)
+    #if os(macOS)
+    private func moveTab(by offset: Int) {
+        guard let session, let tab, let destination = session.adjacentTab(to: tab, by: offset) else { return }
+        _ = session.moveTab(tab, toward: destination)
     }
+    #endif
 }
-#endif

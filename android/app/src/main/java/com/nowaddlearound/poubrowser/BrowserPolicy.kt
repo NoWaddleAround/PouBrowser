@@ -2,20 +2,76 @@ package com.nowaddlearound.poubrowser
 
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.net.URI
 
 internal object BrowserPolicy {
-    class SearchEngine(val name: String, val prefix: String)
+    class SearchEngine private constructor(val id: String, val name: String, val custom: SearchEngineDraft?,
+        private val base: HttpUrl, private val prefix: String, private val suffix: String, private val fillsPath: Boolean) {
+        fun url(query: String): HttpUrl? {
+            val raw = prefix + percentEncode(query, "-._~") + suffix
+            if (fillsPath) {
+                val path = runCatching { URI(raw).rawPath }.getOrNull() ?: return null
+                if (path.split('/').any(::isDotSegment)) return null
+            }
+            return webUrl(raw)?.takeIf { it.isHttps && it.host == base.host && it.port == base.port }
+        }
 
-    /** The first is the default. The typed text goes at the end of `prefix`. */
-    val searchEngines = listOf(
-        SearchEngine("DuckDuckGo", "https://duckduckgo.com/?q="),
-        SearchEngine("Google", "https://www.google.com/search?q="),
-        SearchEngine("Brave Search", "https://search.brave.com/search?q="),
-        SearchEngine("Startpage", "https://www.startpage.com/sp/search?query="),
-        SearchEngine("Ecosia", "https://www.ecosia.org/search?q="),
-        SearchEngine("Bing", "https://www.bing.com/search?q="),
-    )
+        companion object {
+            private const val MARKER = "poubrowser-search-placeholder"
+            private val malformedEscape = Regex("%(?![0-9a-f]{2})", RegexOption.IGNORE_CASE)
+            private val keywordPattern = Regex("[a-z0-9_-]{0,24}")
+
+            fun builtin(name: String, template: String) = requireNotNull(fromTemplate(name, name, template, null))
+
+            fun custom(draft: SearchEngineDraft): SearchEngine? {
+                val entry = draft.copy(name = draft.name.trim(), keyword = draft.keyword.trim().lowercase(), template = draft.template.trim())
+                if (entry.name.isEmpty() || entry.name.length > 60 || entry.name.any(::isControlOrFormat) ||
+                    !keywordPattern.matches(entry.keyword)) return null
+                return fromTemplate(entry.id.toString(), entry.name, entry.template, entry)
+            }
+
+            private fun fromTemplate(id: String, name: String, template: String, custom: SearchEngineDraft?): SearchEngine? {
+                val pieces = template.split("%s")
+                if (template.toByteArray().size > 2048 || pieces.size != 2 || !template.startsWith("https://", ignoreCase = true) ||
+                    template.any { it == '\\' || it.isWhitespace() || isControlOrFormat(it) }) return null
+                var marker = MARKER
+                while (template.contains(marker)) marker += "-"
+                val raw = pieces.joinToString(marker)
+                if (malformedEscape.containsMatchIn(raw)) return null
+                val uri = runCatching { URI(raw) }.getOrNull() ?: return null
+                val authority = uri.rawAuthority ?: return null
+                if (authority.contains('@') || authority.endsWith(':') ||
+                    uri.rawPath.split('/').any(::isDotSegment)) return null
+                val base = webUrl(raw)?.takeIf { it.isHttps } ?: return null
+                val canonical = base.toString().split(marker)
+                val fillsPath = base.encodedPath.contains(marker)
+                val fillsValue = base.encodedQuery?.split('&')?.any { it.substringAfter('=', "").contains(marker) } == true
+                if (canonical.size != 2 || !(fillsPath || fillsValue)) return null
+                return SearchEngine(id, name, custom, base, canonical[0], canonical[1], fillsPath)
+            }
+
+            private fun isControlOrFormat(char: Char) = char.isISOControl() || char in '\u2028'..'\u2029' ||
+                Character.getType(char) == Character.FORMAT.toInt()
+
+            private fun isDotSegment(segment: String): Boolean {
+                val value = segment.replace("%2e", ".", ignoreCase = true)
+                return value == "." || value == ".."
+            }
+
+        }
+    }
+
     private val webScheme = Regex("^https?://", RegexOption.IGNORE_CASE)
+
+    /** The first is the default. */
+    val searchEngines = listOf(
+        SearchEngine.builtin("DuckDuckGo", "https://duckduckgo.com/?q=%s"),
+        SearchEngine.builtin("Google", "https://www.google.com/search?q=%s"),
+        SearchEngine.builtin("Brave Search", "https://search.brave.com/search?q=%s"),
+        SearchEngine.builtin("Startpage", "https://www.startpage.com/sp/search?query=%s"),
+        SearchEngine.builtin("Ecosia", "https://www.ecosia.org/search?q=%s"),
+        SearchEngine.builtin("Bing", "https://www.bing.com/search?q=%s"),
+    )
     private val otherScheme = Regex("^[a-z][a-z0-9+.-]*:", RegexOption.IGNORE_CASE)
     private val trackingParams = setOf(
         "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
@@ -75,10 +131,7 @@ internal object BrowserPolicy {
         return if (stripped) builder.build() else url
     }
 
-    fun searchUrl(query: String, engine: SearchEngine = searchEngines[0]): HttpUrl {
-        val base = engine.prefix.toHttpUrlOrNull()!!
-        return base.newBuilder().setQueryParameter(base.queryParameterName(base.querySize - 1), query).build()
-    }
+    fun searchUrl(query: String, engine: SearchEngine = searchEngines[0]): HttpUrl? = engine.url(query)
 
     fun destination(raw: String, engine: SearchEngine = searchEngines[0]): HttpUrl? {
         val input = raw.trim()
@@ -95,6 +148,25 @@ internal object BrowserPolicy {
         }
         if (otherScheme.containsMatchIn(input) && input.none(Char::isWhitespace)) return null
         return searchUrl(input, engine)
+    }
+
+    fun homeShortcutLabel(title: String, fallback: String, max: Int): String {
+        val label = buildString {
+            title.codePoints().forEach { scalar ->
+                when {
+                    Character.isWhitespace(scalar) || Character.isSpaceChar(scalar) -> append(' ')
+                    Character.isISOControl(scalar) || scalar in 0xd800..0xdfff -> Unit
+                    Character.getType(scalar) == Character.FORMAT.toInt() && scalar != 0x200c && scalar != 0x200d -> Unit
+                    else -> appendCodePoint(scalar)
+                }
+            }
+        }.trim()
+        val length = minOf(max, label.codePointCount(0, label.length))
+        val shortened = label.substring(0, label.offsetByCodePoints(0, length)).trimEnd()
+        return shortened.takeIf { it.codePoints().anyMatch { scalar ->
+            val type = Character.getType(scalar)
+            !Character.isSpaceChar(scalar) && type != Character.FORMAT.toInt() && type != Character.NON_SPACING_MARK.toInt()
+        } } ?: fallback.take(max)
     }
 
     /**
@@ -141,11 +213,14 @@ internal object BrowserPolicy {
     }
 
     /** Percent-encoding for a text directive: only letters, digits and `._~` stay; `-`, `,` and `&` have meaning there. */
-    private fun encodeFragment(text: String) = buildString {
+    private fun encodeFragment(text: String) = percentEncode(text, "._~")
+
+    private fun percentEncode(text: String, safePunctuation: String) = buildString {
         for (byte in text.toByteArray(Charsets.UTF_8)) {
-            val c = byte.toInt() and 0xFF
-            if (c in 'a'.code..'z'.code || c in 'A'.code..'Z'.code || c in '0'.code..'9'.code || c.toChar() in "._~") append(c.toChar())
-            else append('%').append("0123456789ABCDEF"[c shr 4]).append("0123456789ABCDEF"[c and 15])
+            val value = byte.toInt() and 0xff
+            val char = value.toChar()
+            if (char in 'a'..'z' || char in 'A'..'Z' || char in '0'..'9' || char in safePunctuation) append(char)
+            else append('%').append("0123456789ABCDEF"[value ushr 4]).append("0123456789ABCDEF"[value and 0xf])
         }
     }
 
@@ -178,6 +253,11 @@ internal object BrowserPolicy {
     }
 
     fun site(url: HttpUrl): String = url.topPrivateDomain() ?: url.host.trimEnd('.')
+
+    fun permissionOrigin(url: HttpUrl): String? {
+        if (!url.isHttps && url.host !in setOf("localhost", "127.0.0.1", "::1")) return null
+        return url.newBuilder().username("").password("").encodedPath("/").query(null).fragment(null).build().toString()
+    }
 
     /** This device or the local network: loopback, private IPv4 ranges, link-local, localhost, .local. */
     fun isLocal(host: String): Boolean {

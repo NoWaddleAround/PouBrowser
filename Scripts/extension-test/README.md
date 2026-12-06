@@ -1,2 +1,8 @@
 Test extension for PouBrowser (iOS 18.4+ / Mac). Install it with the puzzle button → "Add extension …" and pick this folder.
 Expected: a green bar on every page; the extension's entry in the puzzle menu opens a popup that counts how often it was opened.
+
+On macOS, open Settings → Extensions → Details for this extension. Set its action shortcut to Command–Shift–Y and save. Focus the web page and press the shortcut. The same popup should open and increment its counter. A fresh install leaves the shortcut unassigned until you save it. A disabled extension, a private tab, and another profile without this assignment should leave the shortcut unhandled. Command–L stays assigned to the address bar. After restarting, the regular profile should retain the shortcut. Remove it in Details and confirm that the keyboard no longer opens the popup.
+
+On macOS, iPhone, and iPad, choose “Count command” from the extension’s commands submenu and open the action popup. The separate command counter should advance. In Mac settings, assigning the same chord to both commands should display a conflict.
+
+On iPad with a hardware keyboard, open the settings, then Extensions → Details. Save Command–Shift–Y for the action and Command–Shift–U for “Count command”. Return to a loaded regular tab and try both shortcuts. Open “Extension Shortcuts” in the iPad command menu to check the advertised actions. Repeat after changing profiles, using a private tab, focusing the address field, opening Settings, disabling the extension and restarting the app. With Full Keyboard Access, move focus between the page and the native toolbar and confirm that the toolbar does not trigger a page command. A reserved chord such as Command–L or Command–Shift–J must show a conflict when assigning it.

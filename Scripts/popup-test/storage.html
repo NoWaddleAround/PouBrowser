@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>PouBrowser Storage Test</title>
+<h1>Cache Storage and service workers</h1>
+<button id="create">Create test entries</button>
+<button id="read">Check test entries</button>
+<pre id="result" aria-live="polite"></pre>
+<script>
+const suffixes = ['a', 'b'];
+const cacheName = suffix => 'pou-storage-' + suffix;
+const workerScope = suffix => new URL('/storage-test/' + suffix + '/', location.origin);
+const result = document.getElementById('result');
+async function check() {
+    const cachesHere = await caches.keys();
+    const registrations = await navigator.serviceWorker.getRegistrations();
+    result.textContent = suffixes.map(suffix => {
+        const cached = cachesHere.includes(cacheName(suffix));
+        const registered = registrations.some(item => item.scope === workerScope(suffix).href);
+        return `${suffix}: cache ${cached ? 'present' : 'absent'}, worker ${registered ? 'registered' : 'absent'}`;
+    }).join('\n');
+}
+async function run(action) {
+    try { await action(); } catch (error) { result.textContent = error.message; }
+}
+document.getElementById('create').onclick = () => run(async () => {
+    for (const suffix of suffixes) {
+        const cache = await caches.open(cacheName(suffix));
+        await cache.put(new URL('sample', workerScope(suffix)), new Response('fixture ' + suffix));
+        await navigator.serviceWorker.register('/storage-worker.js', { scope: workerScope(suffix).pathname });
+    }
+    await check();
+});
+document.getElementById('read').onclick = () => run(check);
+</script>
+</html>

@@ -7,6 +7,27 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class BrowserPolicyTest {
+    @Test fun passkeyBrowserModeRequiresWebViewSupportAndHonorsTheOriginPermission() {
+        var calls = 0
+        val enable = { calls++; true }
+        assertEquals(BrowserPasskeys.WEBVIEW_UNSUPPORTED, BrowserPasskeys.evaluate(false, true, enable))
+        assertEquals(BrowserPasskeys.ORIGIN_PERMISSION_MISSING, BrowserPasskeys.evaluate(true, false, enable))
+        assertEquals(0, calls)
+        assertEquals(BrowserPasskeys.BROWSER_MODE, BrowserPasskeys.evaluate(true, true, enable))
+        assertEquals(1, calls)
+        assertEquals(BrowserPasskeys.WEBVIEW_DECLINED, BrowserPasskeys.evaluate(true, true) { false })
+        assertEquals(BrowserPasskeys.WEBVIEW_DECLINED, BrowserPasskeys.evaluate(true, true) { throw SecurityException() })
+    }
+
+    @Test fun permissionKeysAreBoundToSecureOrigins() {
+        fun origin(raw: String) = BrowserPolicy.permissionOrigin(BrowserPolicy.webUrl(raw)!!)
+
+        assertEquals("https://example.com/", origin("https://example.com:443/path?q=foo#part"))
+        assertEquals("https://example.com:8443/", origin("https://example.com:8443/path"))
+        assertEquals("http://[::1]:90/", origin("http://[::1]:90/location"))
+        assertNull(origin("http://example.com/path"))
+    }
+
     @Test fun addressBarAcceptsWebAddressesAndSearches() {
         assertEquals("https://xn--bcher-kva.de/seite", BrowserPolicy.destination("bücher.de/seite")?.toString())
         assertEquals("http://127.0.0.1:8765/path", BrowserPolicy.destination("http://127.0.0.1:8765/path")?.toString())
@@ -38,6 +59,54 @@ class BrowserPolicyTest {
         assertEquals("https://www.ecosia.org/search?q=x", BrowserPolicy.searchUrl("x", engines.getValue("Ecosia")).toString())
         assertEquals("https://www.bing.com/search?q=x", BrowserPolicy.searchUrl("x", engines.getValue("Bing")).toString())
         assertEquals("https://example.com/", BrowserPolicy.destination("example.com", engines.getValue("Bing"))?.toString())
+    }
+
+    @Test fun customSearchEnginesEncodeTheQueryWithinTheirConfiguredUrl() {
+        val custom = BrowserPolicy.SearchEngine.custom(SearchEngineDraft(name = "Example", keyword = "Wiki",
+            template = "https://example.test:8443/search?lang=de&q=%s&view=all"))!!
+        assertEquals("wiki", custom.custom?.keyword)
+        assertEquals("https://example.test:8443/search?lang=de&q=a%2Bb%20%26%20%2F%3F%23%3D%25%20Stra%C3%9Fe&view=all",
+            BrowserPolicy.destination("a+b & /?#=% Straße", custom).toString())
+        assertEquals("https://example.com/", BrowserPolicy.destination("example.com", custom).toString())
+        val path = BrowserPolicy.SearchEngine.custom(SearchEngineDraft(name = "Path", keyword = "",
+            template = "https://example.test/search/%s?lang=de"))!!
+        assertEquals("https://example.test/search/a%2Fb%3Fc?lang=de", BrowserPolicy.searchUrl("a/b?c", path).toString())
+        assertNull(BrowserPolicy.searchUrl("..", path))
+        val literal = BrowserPolicy.SearchEngine.custom(SearchEngineDraft(name = "Literal", keyword = "",
+            template = "https://example.test/poubrowser-search-placeholder?utm_source=%s#results"))!!
+        assertEquals("https://example.test/poubrowser-search-placeholder?utm_source=words%20here#results",
+            BrowserPolicy.destination("words here", literal).toString())
+        for (invalid in listOf("http://example.test/?q=%s", "https://%s.example.test/", "https://example.test/?%s=q",
+            "https://example.test#%s", "https://u@example.test/?q=%s", "https://example.test/?q=%s+t%s",
+            "https://example.test/?q=%q%s", "https://example.test:/?q=%s", "https://example.test/p/%s/../")) {
+            assertNull(invalid, BrowserPolicy.SearchEngine.custom(SearchEngineDraft(name = "Invalid", keyword = "", template = invalid)))
+        }
+    }
+
+    @Test fun searchSettingsKeepCustomSelectionAndShortcutsWithinTheirProfile() {
+        var saved: String? = null
+        val settings = SearchSettings(null, "Brave Search") { saved = it }
+        val draft = SearchEngineDraft(name = "Example", keyword = "Wiki", template = "https://example.test/?q=%s")
+        assertEquals("Brave Search", settings.selected.name)
+        assertTrue(settings.save(draft))
+        settings.select(draft.id.toString())
+        assertEquals("words here", settings.shortcut("@WIKI words here")?.second)
+        assertNull(settings.shortcut("wiki words here"))
+        assertNull(SearchSettings(null, null).shortcut("@wiki words here"))
+        val restored = SearchSettings(saved, "Google")
+        assertEquals(draft.id.toString(), restored.selected.id)
+        assertTrue(restored.save(draft.copy(name = "Renamed")))
+        assertEquals("Renamed", restored.selected.name)
+        assertFalse(restored.save(SearchEngineDraft(name = "Second", keyword = "wiki", template = draft.template)))
+        assertTrue(restored.remove(draft.id))
+        assertEquals("DuckDuckGo", restored.selected.name)
+    }
+
+    @Test fun shortcutLabelsRemoveBidiControlsAndKeepSurrogatePairsIntact() {
+        assertEquals("Title Docs", BrowserPolicy.homeShortcutLabel("\u202e Title\nDocs \u2066", "example.test", 64))
+        assertEquals("example.test", BrowserPolicy.homeShortcutLabel("\u202e\u200e\n", "example.test", 64))
+        assertEquals("example.test", BrowserPolicy.homeShortcutLabel("\u200b\u200d\ufe0f", "example.test", 64))
+        assertEquals("😀😀", BrowserPolicy.homeShortcutLabel("😀😀x", "example.test", 2))
     }
 
     @Test fun cleanUrlStripsTrackingParametersAndPreservesAuthCallbacks() {

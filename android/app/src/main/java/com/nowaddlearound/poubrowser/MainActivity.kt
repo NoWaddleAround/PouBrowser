@@ -6,8 +6,8 @@ import android.app.AlertDialog
 import android.app.Dialog
 import android.app.PictureInPictureParams
 import android.app.PictureInPictureUiState
+import android.app.role.RoleManager
 import android.content.ClipData
-import android.app.DownloadManager
 import android.content.ClipboardManager
 import android.content.Intent
 import android.net.Uri
@@ -20,9 +20,11 @@ import android.graphics.Color
 import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.os.Handler
 import android.os.Looper
 import android.print.PrintManager
+import android.provider.Settings
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.view.ActionMode
@@ -36,7 +38,11 @@ import android.transition.TransitionManager
 import android.transition.TransitionSet
 import android.util.Rational
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.KeyboardShortcutGroup
+import android.view.KeyboardShortcutInfo
+import android.view.Menu
 import android.view.MenuItem
 import android.view.SubMenu
 import android.view.MotionEvent
@@ -62,6 +68,7 @@ import android.widget.ListPopupWindow
 import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Spinner
 import android.widget.TextView
 import android.window.OnBackInvokedDispatcher
 import androidx.core.content.pm.ShortcutInfoCompat
@@ -71,16 +78,19 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
-import androidx.webkit.WebViewCompat
 import okhttp3.HttpUrl
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.text.DateFormat
 import java.text.NumberFormat
+import kotlin.concurrent.thread
 
 class MainActivity : Activity(), BrowserSession.Events {
     private lateinit var session: BrowserSession
     private lateinit var sync: Sync
+    private lateinit var passwordVault: PasswordVaultFlow
     private lateinit var blocker: TrackerBlocker
     private lateinit var root: FrameLayout
     private lateinit var browser: LinearLayout
@@ -98,8 +108,18 @@ class MainActivity : Activity(), BrowserSession.Events {
     private lateinit var exitFullscreenButton: View
     private lateinit var address: EditText
     private lateinit var addressField: LinearLayout
+    private lateinit var siteConnectionButton: ImageButton
+    private var siteConnectionDialog: AlertDialog? = null
+    private var recentlyClosedDialog: AlertDialog? = null
+    private var displayedClosedIds = emptyList<String>()
+    private var displayedConnection: SiteConnectionPage? = null
+    private data class HistoryPick(val session: BrowserSession, val deletionGeneration: Long)
+    private var historyPick: HistoryPick? = null
+    private var historyReader: CancellationSignal? = null
     private lateinit var findBar: LinearLayout
     private lateinit var devTools: DevToolsPanel
+    private var downloadsDialog: DownloadsDialog? = null
+    private val downloadFinished: (MediaDownloads.Item) -> Unit = ::showDownloadResult
     private lateinit var findInput: EditText
     private lateinit var findCount: TextView
     private var findingView: WebView? = null
@@ -128,9 +148,12 @@ class MainActivity : Activity(), BrowserSession.Events {
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var showingTabs = false
     private var openingTabs = false
+    private var focusTabSearch = false
     private var overviewRequest = 0
     private var wiping = false
+    private var switchingProfile = false
     private var enteringPip = false
+    private val heldShortcuts = mutableSetOf<Pair<Int, Int>>()
 
     private val supportsPip get() = packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
     private val inFullscreen get() = fullscreenCallback != null
@@ -140,29 +163,59 @@ class MainActivity : Activity(), BrowserSession.Events {
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        blocker = (application as PouBrowserApp).blocker
-        session = BrowserSession(this, blocker, this)
+        val app = application as PouBrowserApp
+        blocker = app.blocker
+        val selected = app.profiles.selected
+        val profile = selected?.takeIf(::prepareProfile) ?: BrowserProfile.Default
+        session = BrowserSession(this, blocker, this, profile)
+        if (selected == profile && state?.getString(HISTORY_PICK_PROFILE) == profile.storageName("library")) {
+            historyPick = HistoryPick(session, session.library.historyDeletionGeneration)
+        }
         sync = Sync(this, session) { pageChanged() }
+        passwordVault = PasswordVaultFlow(this, profile, {
+            !wiping && !switchingProfile && !isFinishing && !isDestroyed &&
+                app.profiles.selected == session.profile && !session.current.isPrivate && session.current.opener == null
+        }) { notice(it) }
         buildScreen()
         if (Build.VERSION.SDK_INT >= 33) {
             onBackInvokedDispatcher.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, ::handleBack)
         }
-        if (state == null) handleIncomingIntent(intent)
+        val parkedLinks = app.pendingProfileUrls.toList()
+        app.pendingProfileUrls.clear()
+        if (selected == profile) {
+            if (parkedLinks.isNotEmpty()) parkedLinks.forEach(session::openExternal)
+            else if (state == null) handleIncomingIntent(intent)
+        }
         pageChanged()
+        if (selected != profile) notice(L("Das gewählte Profil ist auf diesem WebView nicht verfügbar.",
+            "The selected profile is unavailable in this WebView."), lasting = true)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        val pick = historyPick ?: return
+        if (canChangeHistory(pick.session) && pick.deletionGeneration == pick.session.library.historyDeletionGeneration) {
+            outState.putString(HISTORY_PICK_PROFILE, pick.session.profile.storageName("library"))
+        }
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (switchingProfile) {
+            if (intent.action == Intent.ACTION_VIEW) intent.dataString?.let {
+                (application as PouBrowserApp).pendingProfileUrls.addLast(it)
+            }
+            return
+        }
         if (!wiping) {
-            showingTabs = false
-            syncLayers()
+            closeOverview()
             handleIncomingIntent(intent)
         }
     }
 
     private fun handleIncomingIntent(intent: Intent?) {
-        if (intent?.action == Intent.ACTION_VIEW) {
+        if (intent?.action == Intent.ACTION_VIEW && (application as PouBrowserApp).profiles.selected == session.profile) {
             session.openExternal(intent.dataString)
         }
     }
@@ -209,21 +262,15 @@ class MainActivity : Activity(), BrowserSession.Events {
                 session.close(tab)
                 overview.refresh()
             },
-            onNew = {
+            onNew = { groupId ->
                 showingTabs = false
                 clearNotice()
                 closeFindBar()
-                session.newTab()
+                session.newTab(groupId)
                 syncLayers()
                 address.post { focusAddress() }
             },
-            onReopen = {
-                showingTabs = false
-                clearNotice()
-                closeFindBar()
-                session.reopenClosedTab()
-                syncLayers()
-            },
+            onReopen = ::showRecentlyClosed,
             onDone = ::closeOverview,
         )
         videoHost = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
@@ -347,7 +394,7 @@ class MainActivity : Activity(), BrowserSession.Events {
         addView(icon(R.drawable.ic_close, L("Suche schließen", "Close search")) { closeFindBar() }, barItem)
     }
 
-    private fun openFindBar() {
+    private fun openFindBar(showKeyboard: Boolean = true) {
         if (session.current.address == null) return
         hideBars(false)
         findBar.visibility = View.VISIBLE
@@ -355,7 +402,7 @@ class MainActivity : Activity(), BrowserSession.Events {
         if (query.isNotEmpty()) session.activeView.findAllAsync(query)
         findInput.requestFocus()
         findInput.selectAll()
-        WindowCompat.getInsetsController(window, findInput).show(WindowInsetsCompat.Type.ime())
+        if (showKeyboard) WindowCompat.getInsetsController(window, findInput).show(WindowInsetsCompat.Type.ime())
     }
 
     private fun closeFindBar() {
@@ -380,6 +427,10 @@ class MainActivity : Activity(), BrowserSession.Events {
             background = rounded(getColor(R.color.field), 12)
         }
         addressField = field
+        siteConnectionButton = icon(R.drawable.ic_globe, L("Verbindungsdetails", "Connection Details")) {
+            showSiteConnection()
+        }
+        field.addView(siteConnectionButton, barItem)
         address = EditText(this@MainActivity).apply {
             id = R.id.browser_address
             background = null
@@ -454,6 +505,7 @@ class MainActivity : Activity(), BrowserSession.Events {
             anchorView = field
             inputMethodMode = ListPopupWindow.INPUT_METHOD_NEEDED
             setOnItemClickListener { parent, _, position, _ ->
+                if (session.current.isPrivate || switchingProfile || wiping) return@setOnItemClickListener
                 val page = parent.getItemAtPosition(position) as Page
                 endEditing()
                 clearNotice()
@@ -468,13 +520,18 @@ class MainActivity : Activity(), BrowserSession.Events {
         val text = address.text.toString()
         // Focusing fills in the current address; suggestions start once the user types.
         val matches = if (!address.hasFocus() || text == session.current.address?.toString()) emptyList()
-        else suggest(text, session.library.bookmarks, session.library.history)
+        else suggest(text, session.library.bookmarks, session.library.history, isPrivate = session.current.isPrivate)
         if (matches.isEmpty()) {
-            suggestions.dismiss()
+            clearSuggestions()
             return
         }
         suggestions.setAdapter(pageAdapter(matches))
         suggestions.show()
+    }
+
+    private fun clearSuggestions() {
+        suggestions.dismiss()
+        suggestions.setAdapter(null)
     }
 
     private fun pageAdapter(pages: List<Page>) = object : ArrayAdapter<Page>(this, 0, pages) {
@@ -530,10 +587,9 @@ class MainActivity : Activity(), BrowserSession.Events {
         addView(content, FrameLayout.LayoutParams(-1, -2))
     }
 
-    /** Bookmarks as tiles; without bookmarks the most visited pages; with neither the hint. */
     private fun fillStartPage() {
         val library = session.library
-        val pages = library.bookmarks.take(8).ifEmpty { byVisits(library.history).take(8) }
+        val pages = startPageTiles(library.bookmarks, library.history, session.showsStartPageShortcuts, session.current.isPrivate)
         val total = NumberFormat.getIntegerInstance().format(session.blockedTotal)
         blockedTotal.text = blocker.status + "\n" + L("$total Werbung und Tracker blockiert", "$total ads and trackers blocked")
         favourites.removeAllViews()
@@ -680,12 +736,37 @@ class MainActivity : Activity(), BrowserSession.Events {
 
     private fun closeDevTools() {
         devTools.visibility = View.GONE
+        devTools.hidden()
         WindowCompat.getInsetsController(window, devTools).hide(WindowInsetsCompat.Type.ime())
         root.requestFocus()
     }
 
     override fun pageChanged() {
-        if (wiping || isDestroyed) return
+        if (::passwordVault.isInitialized) passwordVault.cancelIfUnavailable()
+        if (wiping || switchingProfile || isDestroyed) return
+        val private = session.current.isPrivate
+        val privacyChanged = addressField.tag != private
+        if (privacyChanged) {
+            val wasPrivate = addressField.tag == true
+            addressField.tag = private
+            if (private) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+            address.isSaveEnabled = !private
+            if (private || wasPrivate) {
+                clearSuggestions()
+                if (address.hasFocus()) endEditing()
+            }
+            addressField.background = rounded(getColor(if (private) R.color.private_field else R.color.field), 12)
+            address.hint = if (private) L("Privat: Adresse oder Suche", "Private: address or search") else L("Adresse oder Suche", "Address or search")
+        }
+        if (recentlyClosedDialog != null && displayedClosedIds != session.recentlyClosed.map(ClosedTab::id)) {
+            recentlyClosedDialog?.dismiss()
+        }
+        displayedConnection?.let { if (it != session.siteConnectionPage()) siteConnectionDialog?.dismiss() }
+        sitePermissionInvalidated()
+        if (downloadsDialog?.isPrivate?.let { it != session.current.isPrivate } == true) {
+            downloadsDialog?.dismiss()
+            downloadsDialog = null
+        }
         blockedChanged()
         devTools.update()
         if (session.current.progress < 100) hideBars(false)   // a new page starts with the bars
@@ -719,16 +800,8 @@ class MainActivity : Activity(), BrowserSession.Events {
         val count = NumberFormat.getIntegerInstance().format(session.tabs.size)
         tabSwitcher.text = count
         tabSwitcher.contentDescription = L("Tabübersicht · $count offen", "Tab overview · $count open")
-        val private = session.current.isPrivate
-        if (addressField.tag != private) {
-            addressField.tag = private
-            // As in Chrome Incognito: no screenshots, recordings or app-switcher picture of a private tab.
-            if (private) window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            else window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
-            addressField.background = rounded(getColor(if (private) R.color.private_field else R.color.field), 12)
-            address.hint = if (private) L("Privat: Adresse oder Suche", "Private: address or search") else L("Adresse oder Suche", "Address or search")
-        }
         updateAddressControls()
+        if (privacyChanged && !private) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
     }
 
     override fun notice(text: String, destination: HttpUrl?, lasting: Boolean) {
@@ -789,24 +862,6 @@ class MainActivity : Activity(), BrowserSession.Events {
             .show()
     }
 
-    override fun askCertificate(host: String, reason: String, done: (Boolean) -> Unit) {
-        if (wiping || isDestroyed) return done(false)
-        var answered = false
-        AlertDialog.Builder(this)
-            .setTitle(L("Verbindung nicht privat", "Connection not private"))
-            .setMessage(L("$host\n\n$reason\n\nAngreifer könnten mitlesen, was du hier eingibst.",
-                "$host\n\n$reason\n\nAttackers might read what you enter here."))
-            .setPositiveButton(L("Zurück", "Back")) { _, _ -> }
-            .setNegativeButton(L("Trotzdem fortfahren", "Proceed anyway")) { _, _ ->
-                answered = true
-                done(true)
-            }
-            .setOnDismissListener { if (!answered) done(false) }
-            .show()
-            .getButton(AlertDialog.BUTTON_NEGATIVE)
-            .setTextColor(getColor(R.color.danger))
-    }
-
     override fun askUnresponsive(done: (Boolean) -> Unit) {
         if (wiping || isDestroyed) return done(false)
         var answered = false
@@ -824,6 +879,9 @@ class MainActivity : Activity(), BrowserSession.Events {
 
     override fun showLinkActions(link: HttpUrl?, image: HttpUrl?) {
         if (wiping || isDestroyed) return
+        val tab = session.current
+        val page = tab.committed
+        val inspectTarget = tab.elementInspector?.contextAction()
         val cleaned = link?.let(BrowserPolicy::cleanUrl)
         val options = buildList<Triple<String, Int, () -> Unit>> {
             if (cleaned != null) {
@@ -837,16 +895,29 @@ class MainActivity : Activity(), BrowserSession.Events {
                 add(Triple(L("Link teilen", "Share link"), R.drawable.ic_share) { shareUrl(cleaned.toString(), cleaned.host) })
             }
             if (image != null) add(Triple(L("Bild laden", "Save image"), R.drawable.ic_download) { session.downloadMedia(image, audioOnly = false) })
+            add(Triple(L("Element untersuchen", "Inspect element"), R.drawable.ic_inspect) {
+                if (session.current === tab && tab.committed == page) {
+                    openDevTools()
+                    devTools.inspect(inspectTarget)
+                }
+            })
         }
         showActions((cleaned ?: image)?.host, options)
     }
 
     override fun offerDownload(url: HttpUrl, name: String) {
         if (wiping || isDestroyed) return
+        val tab = session.current
+        val page = tab.committed
+        val file = MediaDownloads.safeFileName(name)
+        val warning = if (MediaDownloads.isExecutable(file))
+            L("\n\nDiese Datei kann Programme oder Skripte enthalten.", "\n\nThis file may contain software or scripts.") else ""
         AlertDialog.Builder(this)
             .setTitle(L("Datei laden?", "Download file?"))
-            .setMessage(name + "\n" + url.host)
-            .setPositiveButton(L("Laden", "Download")) { _, _ -> session.downloadMedia(url, audioOnly = false, name = name) }
+            .setMessage(file + "\n" + url.host + warning)
+            .setPositiveButton(L("Laden", "Download")) { _, _ ->
+                if (session.current === tab && tab.committed == page) session.downloadMedia(url, audioOnly = false, name = file)
+            }
             .setNegativeButton(L("Abbrechen", "Cancel"), null)
             .show()
     }
@@ -900,9 +971,11 @@ class MainActivity : Activity(), BrowserSession.Events {
         hideNotice.run()
     }
 
-    private fun focusAddress() {
+    private fun focusAddress(showKeyboard: Boolean = true) {
+        hideBars(false)
         address.requestFocus()
-        WindowCompat.getInsetsController(window, address).show(WindowInsetsCompat.Type.ime())
+        address.selectAll()
+        if (showKeyboard) WindowCompat.getInsetsController(window, address).show(WindowInsetsCompat.Type.ime())
     }
 
     private fun endEditing() {
@@ -920,14 +993,25 @@ class MainActivity : Activity(), BrowserSession.Events {
     private fun updateAddressControls() {
         val editing = address.hasFocus()
         val loading = session.current.progress < 100
+        val origin = WebsiteOrigin.from(session.current.address)
+        val showConnection = !editing && origin != null
+        siteConnectionButton.visibility = if (showConnection) View.VISIBLE else View.GONE
+        siteConnectionButton.setImageResource(if (session.current.isPrivate) R.drawable.ic_private else R.drawable.ic_globe)
+        siteConnectionButton.imageTintList = ColorStateList.valueOf(getColor(when {
+            origin?.usesHttps == false -> R.color.danger
+            session.current.isPrivate -> R.color.private_ink
+            else -> R.color.muted
+        }))
         val addressIcon = when {
+            showConnection -> 0
             session.current.isPrivate -> R.drawable.ic_private
-            editing || session.current.address == null -> R.drawable.ic_search
-            else -> R.drawable.ic_globe
+            else -> R.drawable.ic_search
         }
         if (address.tag != addressIcon) {
             address.tag = addressIcon
-            address.leadingIcon(addressIcon, getColor(if (session.current.isPrivate) R.color.private_ink else R.color.muted))
+            address.setPaddingRelative(dp(if (showConnection) 0 else 12), 0, dp(4), 0)
+            if (showConnection) address.setCompoundDrawablesRelative(null, null, null, null)
+            else address.leadingIcon(addressIcon, getColor(if (session.current.isPrivate) R.color.private_ink else R.color.muted))
         }
         tabSwitcher.visibility = if (editing) View.GONE else View.VISIBLE
         cancelAddress.visibility = if (editing) View.VISIBLE else View.GONE
@@ -943,6 +1027,45 @@ class MainActivity : Activity(), BrowserSession.Events {
             loading -> L("Laden abbrechen", "Stop loading")
             else -> L("Neu laden", "Reload")
         }
+    }
+
+    override fun showFailedConnectionDetails() = showSiteConnection(failedNavigation = true)
+
+    private fun showSiteConnection(failedNavigation: Boolean = false) {
+        val details = session.siteConnectionDetails(failedNavigation) ?: return
+        val message = buildString {
+            appendLine(details.origin.address)
+            append(details.status)
+            details.certificate?.let { certificate ->
+                val dateFormat = DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT)
+                val fields = listOf(
+                    L("Ausgestellt für", "Issued to") to certificate.subject,
+                    L("Ausgestellt von", "Issued by") to certificate.issuer,
+                    L("Gültig ab", "Valid from") to certificate.validFrom?.let(dateFormat::format),
+                    L("Gültig bis", "Valid until") to certificate.validUntil?.let(dateFormat::format),
+                    L("SHA-256-Fingerabdruck", "SHA-256 fingerprint") to certificate.sha256,
+                )
+                append("\n\n")
+                append(L("Serverzertifikat", "Server Certificate"))
+                for ((label, value) in fields) {
+                    if (!value.isNullOrEmpty()) append("\n\n$label\n$value")
+                }
+            }
+        }
+        siteConnectionDialog?.dismiss()
+        val dialog = AlertDialog.Builder(this).setTitle(L("Verbindungsdetails", "Connection Details"))
+            .setMessage(message).setPositiveButton(L("Fertig", "Done"), null).create()
+        if (details.page.tab.isPrivate) dialog.window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        siteConnectionDialog = dialog
+        displayedConnection = details.page
+        dialog.setOnDismissListener {
+            if (siteConnectionDialog === dialog) {
+                siteConnectionDialog = null
+                displayedConnection = null
+            }
+        }
+        dialog.show()
+        dialog.findViewById<TextView>(android.R.id.message)?.setTextIsSelectable(true)
     }
 
     private fun openOverview() {
@@ -994,9 +1117,19 @@ class MainActivity : Activity(), BrowserSession.Events {
         showingTabs = true
         overview.refresh(showCurrent = true)
         syncLayers()
+        if (focusTabSearch) {
+            focusTabSearch = false
+            overview.focusSearch()
+        }
     }
 
     private fun closeOverview() {
+        recentlyClosedDialog?.dismiss()
+        if (openingTabs) {
+            openingTabs = false
+            overviewRequest++
+        }
+        focusTabSearch = false
         showingTabs = false
         syncLayers()
     }
@@ -1011,42 +1144,274 @@ class MainActivity : Activity(), BrowserSession.Events {
             .show()
     }
 
-    /** Bookmarks or history; tap opens in this tab, long press removes. */
+    private fun showRecentlyClosed() {
+        val source = session
+        val entries = source.recentlyClosed
+        if (entries.isEmpty() || wiping || switchingProfile) return
+        val labels = entries.map { entry ->
+            val host = entry.url?.host
+            val title = entry.title.ifBlank { host ?: L("Neuer Tab", "New Tab") }
+            val subtitle = listOfNotNull(host?.takeIf { it != title }, entry.group?.name).joinToString(" · ")
+            if (subtitle.isEmpty()) title else "$title\n$subtitle"
+        }
+        recentlyClosedDialog?.dismiss()
+        val dialog = AlertDialog.Builder(this).setTitle(L("Kürzlich geschlossen", "Recently Closed"))
+            .setItems(labels.toTypedArray()) { _, index ->
+                if (session !== source || wiping || switchingProfile || !showingTabs) return@setItems
+                if (source.reopenClosedTab(entries[index].id)) {
+                    clearNotice()
+                    closeFindBar()
+                    closeOverview()
+                } else overview.refresh()
+            }
+            .setNegativeButton(L("Fertig", "Done"), null).create()
+        recentlyClosedDialog = dialog
+        displayedClosedIds = entries.map(ClosedTab::id)
+        dialog.setOnDismissListener {
+            if (recentlyClosedDialog === dialog) {
+                recentlyClosedDialog = null
+                displayedClosedIds = emptyList()
+            }
+        }
+        dialog.show()
+    }
+
+    /** Tap a history row to open it in this tab, or long-press to remove it. */
     private fun showLibrary(history: Boolean = false) {
+        if (!history) return showBookmarks(emptyList())
         val library = session.library
-        val pages = (if (history) library.history else library.bookmarks).toMutableList()
+        val pages = library.history.toMutableList()
         val rows = pageAdapter(pages)
         val builder = AlertDialog.Builder(this)
-            .setTitle(if (history) L("Verlauf", "History") else L("Lesezeichen", "Bookmarks"))
-            .setIcon(getDrawable(if (history) R.drawable.ic_history else R.drawable.ic_star)?.mutate()?.apply {
+            .setTitle(L("Verlauf", "History"))
+            .setIcon(getDrawable(R.drawable.ic_history)?.mutate()?.apply {
                 setTint(getColor(R.color.muted))
             })
             .setPositiveButton(L("Fertig", "Done"), null)
-            .setNeutralButton(if (history) L("Lesezeichen", "Bookmarks") else L("Verlauf", "History")) { _, _ -> showLibrary(!history) }
+            .setNeutralButton(L("Lesezeichen", "Bookmarks")) { _, _ -> showBookmarks(emptyList()) }
             .setOnDismissListener { pageChanged() }
-        if (pages.isEmpty()) builder.setMessage(if (history) L("Noch kein Verlauf.", "No history yet.")
-            else L("Noch keine Lesezeichen. Im Menü einer Seite hinzufügen.", "No bookmarks yet. Add one from a page's menu."))
+        if (pages.isEmpty()) builder.setMessage(L("Noch kein Verlauf.", "No history yet."))
         else builder.setAdapter(rows) { _, which ->
             clearNotice()
             closeFindBar()
             BrowserPolicy.webUrl(pages[which].url)?.let(session::open)
         }
-        if (history && pages.isNotEmpty()) builder.setNegativeButton(L("Verlauf löschen", "Clear history")) { _, _ ->
-            library.clearHistory()
-            notice(L("Verlauf gelöscht", "History cleared"))
+        val source = session
+        if (canChangeHistory(source)) {
+            builder.setNegativeButton(L("Verlauf verwalten", "Manage history")) { _, _ -> manageHistory(source) }
         }
         val dialog = builder.show()
         dialog.listView?.onItemLongClickListener = AdapterView.OnItemLongClickListener { _, _, position, _ ->
             val page = pages[position]
-            if (history) library.removeVisit(page.url) else library.removeBookmark(page.url)
+            library.removeVisit(page.url)
             rows.remove(page)
             notice(L("Entfernt", "Removed"))
             true
         }
     }
 
+    private fun manageHistory(source: BrowserSession) {
+        val actions = mutableListOf<Pair<String, () -> Unit>>()
+        if (canChangeHistory(source)) actions += L("Verlauf aus Brave oder Chrome importieren …", "Import history from Brave or Chrome …") to {
+            pickHistory(source)
+        }
+        if (canChangeHistory(source) && (source.library.history.isNotEmpty() || source.hasClosedTabs)) {
+            actions += L("Verlauf löschen …", "Clear history …") to { chooseHistoryRange(source) }
+        }
+        if (actions.isNotEmpty()) AlertDialog.Builder(this).setTitle(L("Verlauf verwalten", "Manage history"))
+            .setItems(actions.map { it.first }.toTypedArray()) { _, index -> actions[index].second() }
+            .setNegativeButton(L("Abbrechen", "Cancel"), null)
+            .show()
+    }
+
+    private fun chooseHistoryRange(source: BrowserSession) {
+        if (!canChangeHistory(source)) return
+        val ranges = HistoryRange.entries
+        var selected = HistoryRange.HOUR
+        AlertDialog.Builder(this).setTitle(L("Zeitraum zum Löschen", "Time range to clear"))
+            .setSingleChoiceItems(ranges.map { it.title }.toTypedArray(), selected.ordinal) { _, index -> selected = ranges[index] }
+            .setNegativeButton(L("Abbrechen", "Cancel"), null)
+            .setPositiveButton(L("Weiter", "Continue")) { _, _ -> confirmClearHistory(source, selected) }
+            .show()
+    }
+
+    private fun confirmClearHistory(source: BrowserSession, range: HistoryRange) {
+        if (!canChangeHistory(source)) return
+        val confirmation = L("Löscht Verlaufsadressen nach letztem Besuch und geschlossene Tabs nach Schließzeit. Ältere Einträge ohne Schließzeit fallen unter „Gesamter Zeitraum“.",
+            "Removes history by last visit and closed tabs by closing time. Older tabs without a closing time are cleared with All time.")
+        AlertDialog.Builder(this).setTitle(L("Verlauf löschen · ${range.title}", "Clear History · ${range.title}"))
+            .setMessage(confirmation)
+            .setNegativeButton(L("Abbrechen", "Cancel"), null)
+            .setPositiveButton(L("Löschen", "Clear")) { _, _ ->
+                if (canChangeHistory(source)) {
+                    if (source.clearHistory(range)) notice(L("Verlauf gelöscht", "History cleared"))
+                    else notice(L("Verlauf und geschlossene Tabs konnten nicht vollständig gelöscht werden.",
+                        "History and closed tabs could not be fully removed."))
+                }
+            }.show()
+    }
+
+    private fun showBookmarks(requestedFolder: List<String>) {
+        val library = session.library
+        val collection = library.bookmarkCollection
+        val folder = generateSequence(requestedFolder) { if (it.isEmpty()) null else it.dropLast(1) }
+            .first(collection::containsFolder)
+        val children = collection.children(folder)
+        val pages = collection.pages.filter { it.folder == folder }
+        val labels = children.map { "▸  $it" } + pages.map { it.title.ifBlank { it.url } + "\n" + it.url }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(folder.lastOrNull() ?: L("Lesezeichen", "Bookmarks"))
+            .setPositiveButton(L("Fertig", "Done"), null)
+            .setNegativeButton(L("Neuer Ordner", "New Folder")) { _, _ -> editBookmarkFolder(library, collection, folder, null) }
+            .setNeutralButton(if (folder.isEmpty()) L("Verlauf", "History") else L("Übergeordneter Ordner", "Parent Folder")) { _, _ ->
+                if (folder.isEmpty()) showLibrary(history = true) else showBookmarks(folder.dropLast(1))
+            }
+            .setOnDismissListener { pageChanged() }
+            .apply {
+                if (labels.isEmpty()) setMessage(if (folder.isEmpty()) L("Noch keine Lesezeichen.", "No bookmarks yet.")
+                    else L("Dieser Ordner ist leer.", "This folder is empty."))
+                else setItems(labels.toTypedArray()) { _, index ->
+                    if (index < children.size) {
+                        showBookmarks(folder + children[index])
+                    } else {
+                        clearNotice()
+                        closeFindBar()
+                        BrowserPolicy.webUrl(pages[index - children.size].url)?.let(session::open)
+                    }
+                }
+            }
+            .show()
+        dialog.listView?.setOnItemLongClickListener { _, _, index, _ ->
+            if (index < children.size) {
+                dialog.dismiss()
+                showBookmarkFolderActions(library, collection, folder, folder + children[index])
+                return@setOnItemLongClickListener true
+            }
+            val page = pages.getOrNull(index - children.size) ?: return@setOnItemLongClickListener false
+            dialog.dismiss()
+            val actions = arrayOf(L("Bearbeiten", "Edit"), L("Entfernen", "Remove"))
+            AlertDialog.Builder(this).setTitle(page.title.ifBlank { page.url })
+                .setItems(actions) { _, choice ->
+                    if (choice == 0) editBookmark(page) { showBookmarks(folder) }
+                    else {
+                        library.removeBookmark(page.url)
+                        showBookmarks(folder)
+                    }
+                }
+                .setOnCancelListener { showBookmarks(folder) }.show()
+            true
+        }
+    }
+
+    private fun showBookmarkFolderActions(library: Library, snapshot: BookmarkCollection, parent: List<String>, path: List<String>) {
+        val actions = arrayOf(L("Umbenennen oder verschieben", "Rename or Move"), L("Ordner löschen …", "Delete Folder …"))
+        fun back() { if (session.library === library) showBookmarks(parent) }
+        AlertDialog.Builder(this).setTitle(path.last()).setItems(actions) { _, choice ->
+            if (choice == 0) {
+                editBookmarkFolder(library, snapshot, parent, path)
+            } else {
+                AlertDialog.Builder(this).setTitle(L("Ordner und Inhalt löschen?", "Delete Folder and Contents?"))
+                    .setMessage(path.joinToString(" › "))
+                    .setPositiveButton(L("Löschen", "Delete")) { _, _ ->
+                        if (session.library !== library) return@setPositiveButton
+                        if (library.bookmarkCollection !== snapshot) {
+                            notice(L("Die Lesezeichen wurden inzwischen geändert. Wähle den Ordner erneut aus.",
+                                "Bookmarks changed while the dialog was open. Select the folder again."))
+                        } else if (!library.deleteBookmarkFolder(path)) {
+                            notice(L("Ordner konnte nicht gelöscht werden.", "Could not delete the folder."))
+                        }
+                    }
+                    .setNegativeButton(L("Abbrechen", "Cancel"), null)
+                    .setOnDismissListener { back() }.show()
+            }
+        }.setOnCancelListener { back() }.show()
+    }
+
+    private fun editBookmarkFolder(library: Library, snapshot: BookmarkCollection, parent: List<String>, path: List<String>?) {
+        if (session.library !== library) return
+        val parents = snapshot.availableParents(path)
+        val name = EditText(this).apply {
+            id = View.generateViewId()
+            hint = L("Ordnername", "Folder Name")
+            setSingleLine()
+            setText(path?.last().orEmpty())
+        }
+        val target = Spinner(this).apply {
+            id = View.generateViewId()
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_item, parents.map {
+                if (it.isEmpty()) L("Lesezeichen", "Bookmarks") else it.joinToString(" › ")
+            }).apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+            setSelection(parents.indexOf(parent).coerceAtLeast(0))
+        }
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), 0, dp(20), 0)
+            addView(name)
+            addView(label(L("Übergeordneter Ordner", "Parent Folder"), 14f).apply { labelFor = target.id })
+            addView(target)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(if (path == null) L("Neuer Ordner", "New Folder") else L("Ordner bearbeiten", "Edit Folder"))
+            .setView(ScrollView(this).apply { addView(fields) })
+            .setPositiveButton(L("Sichern", "Save"), null)
+            .setNegativeButton(L("Abbrechen", "Cancel"), null)
+            .setOnDismissListener { if (session.library === library) showBookmarks(parent) }.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (session.library !== library || library.bookmarkCollection !== snapshot) {
+                if (session.library === library) notice(L("Die Lesezeichen wurden inzwischen geändert. Öffne das Fenster erneut.",
+                    "Bookmarks changed while the dialog was open. Reopen this window."))
+                dialog.dismiss()
+                return@setOnClickListener
+            }
+            val destination = parents.getOrNull(target.selectedItemPosition) ?: return@setOnClickListener
+            val text = name.text.toString()
+            val saved = if (path == null) library.createBookmarkFolder(destination, text) else library.moveBookmarkFolder(path, destination, text)
+            if (saved) dialog.dismiss() else name.error = L("Ordner konnte nicht gespeichert werden. Prüfe Namen und Ziel.",
+                "Could not save folder. Check the name and destination.")
+        }
+    }
+
+    private fun editBookmark(page: Page, finished: () -> Unit) {
+        val name = EditText(this).apply {
+            hint = L("Titel", "Title")
+            setSingleLine()
+            setText(page.title)
+        }
+        val address = EditText(this).apply {
+            hint = L("Webadresse", "Web Address")
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine()
+            setText(page.url)
+        }
+        val path = EditText(this).apply {
+            hint = L("Ordner (eine Ebene pro Zeile)", "Folder (one level per line)")
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+            setText(page.folder.joinToString("\n"))
+        }
+        val fields = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), 0, dp(20), 0)
+            addView(name)
+            addView(address)
+            addView(path)
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(L("Lesezeichen bearbeiten", "Edit Bookmark"))
+            .setView(ScrollView(this).apply { addView(fields) })
+            .setPositiveButton(L("Sichern", "Save"), null)
+            .setNegativeButton(L("Abbrechen", "Cancel"), null)
+            .setOnDismissListener { finished() }.show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            if (session.library.editBookmark(page, address.text.toString(), name.text.toString(), path.text.toString().lines())) {
+                dialog.dismiss()
+            } else {
+                address.error = L("Ungültige Adresse, Duplikat oder inzwischen geändertes Lesezeichen.",
+                    "Invalid address, duplicate, or bookmark changed since opening.")
+            }
+        }
+    }
+
     private fun showSettings(anchor: View) {
-        if (wiping) return
+        if (wiping || switchingProfile) return
         PopupMenu(this, anchor).apply {
             // Icons as in the iOS menu and in Chrome, Firefox and Brave; Android shows them from API 29 on.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) setForceShowIcon(true)
@@ -1054,8 +1419,13 @@ class MainActivity : Activity(), BrowserSession.Events {
             fun MenuItem.symbol(id: Int, color: Int = ink): MenuItem = setIcon(getDrawable(id)?.mutate()?.apply { setTint(color) })
             fun SubMenu.symbol(id: Int): SubMenu = setIcon(getDrawable(id)?.mutate()?.apply { setTint(ink) })
             val url = session.current.address
+            val shortcutPage = currentHomeShortcutPage()
+            val passwordTarget = session.passwordFillTarget()
             // Used often on top; zoom, the protection switches and the app settings one level down (as on iOS).
             if (url != null) {
+                if (passwordTarget != null) {
+                    menu.add(0, 79, 0, L("Gespeichertes Passwort einsetzen …", "Fill saved password …")).symbol(R.drawable.ic_private)
+                }
                 val zoom = session.zoom(url)
                 menu.addSubMenu(0, 30, 0, L("Zoom: $zoom %", "Zoom: $zoom %")).symbol(R.drawable.ic_zoom).apply {
                     add(0, 13, 0, L("Größer", "Larger")).symbol(R.drawable.ic_zoom).isEnabled = zoom < 300
@@ -1067,7 +1437,7 @@ class MainActivity : Activity(), BrowserSession.Events {
                     else L("Lesezeichen hinzufügen", "Add bookmark")).symbol(if (marked) R.drawable.ic_star_filled else R.drawable.ic_star)
                 menu.add(0, 7, 0, L("Seite teilen", "Share page")).symbol(R.drawable.ic_share)
                 menu.add(0, 28, 0, L("Drucken …", "Print …")).symbol(R.drawable.ic_reader)
-                if (!session.current.isPrivate) menu.add(0, 29, 0, L("Zum Startbildschirm hinzufügen", "Add to Home screen")).symbol(R.drawable.ic_add)
+                if (shortcutPage != null) menu.add(0, 29, 0, L("Zum Startbildschirm hinzufügen", "Add to Home screen")).symbol(R.drawable.ic_add)
                 menu.add(0, 8, 0, L("Auf der Seite suchen", "Find on page")).symbol(R.drawable.ic_search)
                 menu.add(0, 20, 0, L("Lesemodus", "Reader mode")).symbol(R.drawable.ic_reader)
                 if (session.current.hasMedia) {
@@ -1079,8 +1449,14 @@ class MainActivity : Activity(), BrowserSession.Events {
                         add(0, 39, 0, L("+85 s (Intro überspringen)", "+85 s (skip intro)"))
                         for ((index, boost) in videoBoosts.withIndex()) add(0, 50 + index, 0, L("Lautstärke ", "Volume ") + boost + " %")
                     }
-                    menu.add(0, 46, 0, if (session.current.muted) L("Ton an", "Unmute tab") else L("Tab stummschalten", "Mute tab"))
-                        .symbol(R.drawable.ic_close)
+                }
+                if (session.canToggleTabMute) {
+                    val muteLabel = if (session.supportsNativeTabMute) {
+                        if (session.current.muted) L("Tab-Ton einschalten", "Unmute tab") else L("Tab stummschalten", "Mute tab")
+                    } else {
+                        if (session.current.muted) L("Medienton einschalten", "Unmute media") else L("Medien stummschalten", "Mute media")
+                    }
+                    menu.add(0, 46, 0, muteLabel).symbol(R.drawable.ic_close)
                 }
                 menu.add(0, 25, 0, L("Entwicklertools", "Developer tools")).symbol(R.drawable.ic_code)
                 val blocked = NumberFormat.getIntegerInstance().format(session.current.blocked.get())
@@ -1097,6 +1473,8 @@ class MainActivity : Activity(), BrowserSession.Events {
                         isCheckable = true
                         isChecked = session.filteringAllowed(url)
                     }
+                    if (session.editablePermissionOrigin() != null)
+                        add(0, 70, 0, L("Website-Berechtigungen …", "Site permissions …")).symbol(R.drawable.ic_shield)
                     add(0, 9, 0, L("Desktop-Webseite", "Desktop site")).symbol(R.drawable.ic_desktop).apply {
                         isCheckable = true
                         isChecked = session.desktopAllowed(url)
@@ -1119,11 +1497,21 @@ class MainActivity : Activity(), BrowserSession.Events {
             menu.add(0, 33, 0, L("Downloads", "Downloads")).symbol(R.drawable.ic_download)
             if (session.supportsPrivate) menu.add(0, 19, 0, L("Neuer privater Tab", "New private tab")).symbol(R.drawable.ic_private)
             menu.addSubMenu(0, 32, 0, L("Einstellungen", "Settings")).symbol(R.drawable.ic_settings).apply {
-                add(0, 16, 0, L("Suchmaschine: ", "Search engine: ") + session.searchEngine.name).symbol(R.drawable.ic_search)
+                add(0, 76, 0, L("Browserprofile", "Browser Profiles") + " · " + session.profile.title).symbol(R.drawable.ic_tabs)
+                add(0, 16, 0, L("Suchmaschine: ", "Search engine: ") + session.searchSettings.selected.name).symbol(R.drawable.ic_search)
+                val isDefault = isDefaultBrowser()
+                add(0, 73, 0, if (isDefault) L("PouBrowser ist Standardbrowser", "PouBrowser is the default browser")
+                    else L("Als Standardbrowser festlegen …", "Set as default browser …"))
+                    .symbol(R.drawable.ic_globe).isEnabled = !isDefault
                 add(0, 6, 0, L("Seiten abdunkeln", "Darken pages")).symbol(R.drawable.ic_moon).apply {
                     isCheckable = true
                     isChecked = session.darkPages
                 }
+                add(0, 81, 0, L("Schnellzugriffe auf der Startseite anzeigen", "Show shortcuts on the start page"))
+                    .symbol(R.drawable.ic_star).apply {
+                        isCheckable = true
+                        isChecked = session.showsStartPageShortcuts
+                    }
                 add(0, 47, 0, L("Cookie-Banner ablehnen", "Reject cookie banners")).symbol(R.drawable.ic_shield).apply {
                     isCheckable = true
                     isChecked = session.rejectCookies
@@ -1139,11 +1527,20 @@ class MainActivity : Activity(), BrowserSession.Events {
                 add(blocker.status).isEnabled = false
                 add(0, 3, 0, L("Filterlisten aktualisieren", "Update filter lists")).symbol(R.drawable.ic_download)
                 add(0, 24, 0, L("Ausnahmen und Sperrliste", "Exceptions and block list")).symbol(R.drawable.ic_shield)
+                add(0, 75, 0, L("Website-Berechtigungen …", "Site permissions …")).symbol(R.drawable.ic_shield)
                 add(0, 26, 0, L("Synchronisierung", "Sync")).symbol(R.drawable.ic_refresh)
+                if (!session.current.isPrivate && session.current.opener == null) {
+                    add(0, 78, 0, L("Passwörter", "Passwords")).symbol(R.drawable.ic_private)
+                }
+                add(0, 80, 0, L("Passkeys …", "Passkeys …")).symbol(R.drawable.ic_private)
+                if (sync.folder != null && session.canShareTabs) {
+                    add(0, 77, 0, L("Tabs von anderen Geräten", "Tabs from other devices")).symbol(R.drawable.ic_tabs)
+                }
                 add(0, 34, 0, L("Lesezeichen importieren …", "Import bookmarks …")).symbol(R.drawable.ic_star)
                 add(0, 35, 0, L("Lesezeichen exportieren …", "Export bookmarks …")).symbol(R.drawable.ic_share)
-                    .isEnabled = session.library.bookmarks.isNotEmpty()
+                    .isEnabled = session.library.bookmarks.isNotEmpty() || session.library.bookmarkCollection.folders.isNotEmpty()
                 add(0, 4, 0, L("Protokoll teilen", "Share log")).symbol(R.drawable.ic_share).isEnabled = session.log.isNotEmpty()
+                add(0, 74, 0, L("Tastenkürzel", "Keyboard shortcuts")).symbol(R.drawable.ic_book)
                 add(0, 10, 0, L("Lizenzen", "Licenses")).symbol(R.drawable.ic_reader)
             }
             setOnMenuItemClickListener {
@@ -1192,8 +1589,16 @@ class MainActivity : Activity(), BrowserSession.Events {
                     24 -> showSiteLists()
                     25 -> openDevTools()
                     26 -> showSync()
+                    77 -> showSharedTabs()
+                    78 -> passwordVault.show()
+                    80 -> showPasskeys()
+                    81 -> {
+                        session.showsStartPageShortcuts = !session.showsStartPageShortcuts
+                        if (emptyPage.visibility == View.VISIBLE) fillStartPage()
+                    }
+                    79 -> passwordTarget?.let(passwordVault::requestFill)
                     28 -> printPage()
-                    29 -> session.current.address?.let(::addToHomeScreen)
+                    29 -> shortcutPage?.let(::addToHomeScreen)
                     in 40 until 40 + videoSpeeds.size -> session.videoAction("speed", videoSpeeds[it.itemId - 40])
                     37 -> session.videoAction("seek", -10.0)
                     38 -> session.videoAction("seek", 10.0)
@@ -1202,10 +1607,16 @@ class MainActivity : Activity(), BrowserSession.Events {
                     46 -> session.toggleMute()
                     47 -> session.rejectCookies = !session.rejectCookies
                     48 -> session.httpsOnly = !session.httpsOnly
-                    33 -> runCatching { startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
-                        .onFailure { notice(L("Keine Downloads-App auf diesem Gerät", "No downloads app on this device")) }
+                    70 -> session.editablePermissionOrigin()?.let { showSitePermissions(it) }
+                    75 -> showPermissionOrigins()
+                    76 -> showBrowserProfiles()
+                    73 -> chooseDefaultBrowser()
+                    33 -> openDownloads()
+                    74 -> requestShowKeyboardShortcuts()
                     34 -> pickDocument(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
-                        .setType("text/html"), PICK_BOOKMARKS_IMPORT)
+                        .setType("*/*")
+                        .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/html", "application/json", "application/octet-stream")),
+                        PICK_BOOKMARKS_IMPORT)
                     35 -> pickDocument(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                         .setType("text/html").putExtra(Intent.EXTRA_TITLE, "bookmarks.html"), PICK_BOOKMARKS_EXPORT)
                     4 -> {
@@ -1221,8 +1632,162 @@ class MainActivity : Activity(), BrowserSession.Events {
         }
     }
 
+    private fun showPasskeys() {
+        val message = when (BrowserPasskeys.status(session.activeView)) {
+            BrowserPasskeys.BROWSER_MODE -> L(
+                "Der WebView-Browsermodus ist aktiv. Ob eine Anmeldung möglich ist, hängt von der Website und deinem Passkey-Anbieter ab. Passkeys gehören zum Anbieter und können dort auch nach dem Schließen privater Tabs gespeichert bleiben.",
+                "WebView browser mode is active. Sign-in depends on the website and your passkey provider. The provider can keep passkeys after private tabs close.",
+            )
+            BrowserPasskeys.WEBVIEW_UNSUPPORTED -> L(
+                "Die installierte Android System WebView unterstützt diese Funktion nicht.",
+                "The installed Android System WebView does not support this feature.",
+            )
+            BrowserPasskeys.ORIGIN_PERMISSION_MISSING -> L(
+                "Diese Installation hat keine Android-Berechtigung für Passkeys auf Websites.",
+                "This installation lacks the Android permission for website passkeys.",
+            )
+            BrowserPasskeys.WEBVIEW_DECLINED -> L(
+                "Die WebView konnte den Browsermodus für Passkeys nicht aktivieren.",
+                "WebView could not enable browser mode for passkeys.",
+            )
+        }
+        AlertDialog.Builder(this).setTitle(L("Passkeys", "Passkeys"))
+            .setMessage(message).setPositiveButton("OK", null).show()
+    }
+
+    private fun showBrowserProfiles() {
+        val app = application as PouBrowserApp
+        val title = L("Browserprofile", "Browser Profiles")
+        val profiles = app.profiles.all
+        AlertDialog.Builder(this).setTitle(title).setNegativeButton(L("Fertig", "Done"), null).apply {
+            if (!app.supportsProfiles) {
+                setMessage(L("Browserprofile benötigen ein neueres Android System WebView.",
+                    "Browser profiles need a newer Android System WebView."))
+                if (app.profiles.selected != BrowserProfile.Default) {
+                    setPositiveButton(L("Standardprofil verwenden", "Use Default Profile")) { _, _ -> switchProfile(BrowserProfile.Default) }
+                }
+            } else {
+                setSingleChoiceItems(profiles.map { it.title }.toTypedArray(), profiles.indexOf(session.profile)) { dialog, index ->
+                    dialog.dismiss()
+                    switchProfile(profiles[index])
+                }
+                setPositiveButton(L("Neues Profil …", "New Profile …")) { _, _ -> createBrowserProfile() }
+            }
+        }.show()
+    }
+
+    private fun createBrowserProfile() {
+        val profiles = (application as PouBrowserApp).profiles
+        val input = EditText(this).apply {
+            hint = L("Profilname", "Profile Name")
+            setSingleLine()
+        }
+        val dialog = AlertDialog.Builder(this).setTitle(L("Neues Profil", "New Profile"))
+            .setView(FrameLayout(this).apply {
+                setPadding(dp(20), dp(6), dp(20), 0)
+                addView(input)
+            })
+            .setNegativeButton(L("Abbrechen", "Cancel"), null)
+            .setPositiveButton(L("Erstellen", "Create"), null).show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val name = BrowserProfiles.availableName(input.text.toString(), profiles.all)
+            if (name == null) {
+                input.error = L("Gib einen freien Profilnamen ein.", "Enter an available profile name.")
+                return@setOnClickListener
+            }
+            val profile = BrowserProfile(java.util.UUID.randomUUID(), name)
+            if (!prepareProfile(profile) || !profiles.add(profile)) {
+                input.error = L("Profil konnte nicht eingerichtet werden.", "Could not set up the profile.")
+                return@setOnClickListener
+            }
+            dialog.dismiss()
+            switchProfile(profile)
+        }
+    }
+
+    private fun prepareProfile(profile: BrowserProfile): Boolean {
+        val name = profile.webViewName ?: return true
+        val app = application as PouBrowserApp
+        return app.supportsProfiles && runCatching { app.webProfile(name) }.isSuccess
+    }
+
+    private fun switchProfile(profile: BrowserProfile) {
+        val profiles = (application as PouBrowserApp).profiles
+        if (switchingProfile || wiping || (session.profile == profile && profiles.selected == profile)) return
+        fun switch() {
+            passwordVault.invalidate()
+            if (!prepareProfile(profile) || !profiles.select(profile)) {
+                notice(L("Profil konnte nicht geöffnet werden.", "Could not open the profile."))
+                return
+            }
+            session.save()
+            recentlyClosedDialog?.dismiss()
+            clearSuggestions()
+            switchingProfile = true
+            recreate()
+        }
+        if (session.tabs.any { it.isPrivate }) {
+            AlertDialog.Builder(this)
+                .setMessage(L("Beim Profilwechsel werden die privaten Tabs geschlossen.", "Switching profiles closes the private tabs."))
+                .setNegativeButton(L("Abbrechen", "Cancel"), null)
+                .setPositiveButton(L("Profil wechseln", "Switch Profile")) { _, _ -> switch() }
+                .show()
+        } else switch()
+    }
+
+    private fun showPermissionOrigins() {
+        val origins = session.permissionOrigins()
+        AlertDialog.Builder(this).setTitle(L("Website-Berechtigungen", "Site permissions"))
+            .setPositiveButton(L("Fertig", "Done"), null)
+            .apply {
+                if (origins.isEmpty()) setMessage(L("Für Kamera, Mikrofon und Standort sind keine Regeln gespeichert.",
+                    "There are no saved rules for camera, microphone, or location."))
+                else setItems(origins.map { it.removeSuffix("/") }.toTypedArray()) { _, index ->
+                    showSitePermissions(origins[index], ::showPermissionOrigins)
+                }
+            }.show()
+    }
+
+    private fun showSitePermissions(origin: String, onClose: () -> Unit = {}) {
+        fun SitePermission.title() = when (this) {
+            SitePermission.LOCATION -> L("Standort", "Location")
+            SitePermission.CAMERA -> L("Kamera", "Camera")
+            SitePermission.MICROPHONE -> L("Mikrofon", "Microphone")
+        }
+        fun PermissionChoice.title() = when (this) {
+            PermissionChoice.ASK -> L("Nachfragen", "Ask")
+            PermissionChoice.ALLOW -> L("Zulassen", "Allow")
+            PermissionChoice.BLOCK -> L("Blockieren", "Block")
+        }
+        val rows = SitePermission.entries.map { "${it.title()} · ${session.permissionChoice(origin, it).title()}" }
+        val title = origin.removeSuffix("/")
+        AlertDialog.Builder(this).setTitle(title)
+            .setPositiveButton(L("Fertig", "Done")) { _, _ -> onClose() }
+            .setOnCancelListener { onClose() }
+            .setItems(rows.toTypedArray()) { _, index ->
+                val permission = SitePermission.entries[index]
+                val choices = PermissionChoice.entries
+                val selected = choices.indexOf(session.permissionChoice(origin, permission))
+                AlertDialog.Builder(this).setTitle("${permission.title()} · $title")
+                    .setSingleChoiceItems(choices.map { it.title() }.toTypedArray(), selected) { dialog, choice ->
+                        session.setPermissionChoice(origin, permission, choices[choice])
+                        dialog.dismiss()
+                    }
+                    .setNegativeButton(L("Abbrechen", "Cancel"), null)
+                    .setOnDismissListener { if (!isFinishing && !isDestroyed) showSitePermissions(origin, onClose) }
+                    .show()
+            }.show()
+    }
+
+    private var sitePermissionDialog: AlertDialog? = null
+    private var sitePermissionIsCurrent: (() -> Boolean)? = null
+    private var browserStarted = false
     private var permissionAnswer: ((Boolean) -> Unit)? = null
     private var permissionsAsked = emptyArray<String>()
+
+    override fun sitePermissionInvalidated() {
+        if (sitePermissionIsCurrent?.invoke() == false) sitePermissionDialog?.dismiss()
+    }
 
     /** Location counts when either the precise or the approximate one is granted. */
     private fun granted(permissions: Array<String>): Boolean {
@@ -1231,25 +1796,48 @@ class MainActivity : Activity(), BrowserSession.Events {
         return other.all(::has) && (location.isEmpty() || location.any(::has))
     }
 
-    override fun askSitePermission(host: String, what: String, permissions: Array<String>, done: (Boolean) -> Unit) {
-        AlertDialog.Builder(this)
-            .setMessage(L("$host möchte $what verwenden", "$host wants to use $what"))
-            .setPositiveButton(L("Zulassen", "Allow")) { _, _ ->
-                if (granted(permissions)) return@setPositiveButton done(true)
-                permissionAnswer?.invoke(false)
-                permissionAnswer = done
-                permissionsAsked = permissions
-                requestPermissions(permissions, SITE_PERMISSION)
+    override fun askSitePermission(origin: String, what: String, permissions: Array<String>, needsConsent: Boolean,
+                                   isCurrent: () -> Boolean, done: (Boolean) -> Unit) {
+        fun active() = browserStarted && !isFinishing && !isDestroyed && !wiping && !switchingProfile && !showingTabs &&
+            !openingTabs && !isInPictureInPictureMode && isCurrent()
+        if (!active() || sitePermissionDialog != null || permissionAnswer != null) return done(false)
+
+        fun authorize() {
+            if (!active()) return done(false)
+            if (granted(permissions)) return done(true)
+            permissionAnswer = { done(it && active()) }
+            permissionsAsked = permissions
+            requestPermissions(permissions, SITE_PERMISSION)
+        }
+        if (!needsConsent) return authorize()
+
+        var accepted = false
+        val address = origin.removeSuffix("/")
+        val dialog = AlertDialog.Builder(this)
+            .setMessage(L("$address möchte $what verwenden.", "$address wants to use $what."))
+            .setPositiveButton(L("Einmal zulassen", "Allow once")) { _, _ ->
+                accepted = true
+                authorize()
             }
-            .setNegativeButton(L("Blockieren", "Block")) { _, _ -> done(false) }
-            .setOnCancelListener { done(false) }
-            .show()
+            .setNegativeButton(L("Ablehnen", "Deny"), null)
+            .setOnDismissListener {
+                sitePermissionDialog = null
+                sitePermissionIsCurrent = null
+                if (!accepted) done(false)
+            }.create()
+        sitePermissionDialog = dialog
+        sitePermissionIsCurrent = ::active
+        dialog.show()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode != SITE_PERMISSION) return
-        permissionAnswer?.invoke(granted(permissionsAsked))
+        val answer = permissionAnswer
+        val allowed = grantResults.isNotEmpty() && granted(permissionsAsked)
         permissionAnswer = null
+        permissionsAsked = emptyArray()
+        answer?.invoke(allowed)
     }
 
     /** Print or "Save as PDF" through Android's print dialog, as in Chrome. */
@@ -1259,12 +1847,50 @@ class MainActivity : Activity(), BrowserSession.Events {
             .onFailure { notice(L("Drucken ist auf diesem Gerät nicht möglich", "Printing is not available on this device")) }
     }
 
-    /** A launcher shortcut that opens the page in PouBrowser, with the site's icon or its letter. */
-    private fun addToHomeScreen(url: HttpUrl) {
-        if (!ShortcutManagerCompat.isRequestPinShortcutSupported(this)) {
+    private fun openDownloads() {
+        downloadsDialog?.dismiss()
+        val source = session
+        downloadsDialog = DownloadsDialog(this, source.downloads, source.current.isPrivate) { item ->
+            session === source && !wiping && !switchingProfile && !isDestroyed && source.resumeDownload(item)
+        }.also { it.show() }
+    }
+
+    private fun showDownloadResult(item: MediaDownloads.Item) {
+        if (item.isPrivate != session.current.isPrivate || wiping || isDestroyed) return
+        val text = when (item.state) {
+            DownloadState.COMPLETE -> L("Download gespeichert: ${item.name}", "Download saved: ${item.name}")
+            DownloadState.CANCELLED -> L("Download abgebrochen", "Download cancelled")
+            DownloadState.PAUSED -> L("Download pausiert", "Download paused")
+            DownloadState.FAILED -> if (item.audioUnavailable)
+                L("Der Ton dieses Videos lässt sich nicht als m4a speichern", "This video's sound can't be saved as m4a")
+            else L("Download fehlgeschlagen", "Download failed")
+            else -> return
+        }
+        noticeAction(text, L("Downloads", "Downloads"), lasting = false, run = ::openDownloads)
+    }
+
+    private data class HomeShortcutPage(val owner: BrowserSession, val tab: BrowserSession.Tab, val document: Any, val address: HttpUrl)
+
+    private fun currentHomeShortcutPage(): HomeShortcutPage? {
+        val tab = session.current
+        if (wiping || switchingProfile || isFinishing || isDestroyed || tab.isPrivate || tab.opener != null ||
+            tab.failed || !tab.connectionCommitted || tab.progress < 100) return null
+        val document = tab.permissionDocument ?: return null
+        val address = tab.address ?: return null
+        val visible = tab.webView?.url?.let(BrowserPolicy::webUrl)
+        val origin = WebsiteOrigin.from(address) ?: return null
+        if (address != visible || origin != WebsiteOrigin.from(tab.committed)) return null
+        return HomeShortcutPage(session, tab, document, address)
+    }
+
+    /** A launcher shortcut that opens the selected page in PouBrowser, with the site's icon or its letter. */
+    private fun addToHomeScreen(page: HomeShortcutPage) {
+        if (page != currentHomeShortcutPage()) return
+        if (!runCatching { ShortcutManagerCompat.isRequestPinShortcutSupported(this) }.getOrDefault(false)) {
             notice(L("Der Startbildschirm nimmt keine Verknüpfungen an", "The Home screen does not accept shortcuts"))
             return
         }
+        val url = page.address
         val host = url.host.removePrefix("www.")
         val size = dp(48)
         val picture = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
@@ -1283,42 +1909,145 @@ class MainActivity : Activity(), BrowserSession.Events {
             paint.typeface = android.graphics.Typeface.DEFAULT_BOLD
             canvas.drawText(host.take(1).uppercase(), size / 2f, size / 2f - (paint.descent() + paint.ascent()) / 2, paint)
         }
-        val title = session.current.title.ifBlank { host }
-        val shortcut = ShortcutInfoCompat.Builder(this, url.toString())
-            .setShortLabel(title.take(24))
-            .setLongLabel(title.take(64))
-            .setIcon(IconCompat.createWithBitmap(picture))
-            .setIntent(Intent(Intent.ACTION_VIEW, Uri.parse(url.toString()), this, MainActivity::class.java))
-            .build()
-        ShortcutManagerCompat.requestPinShortcut(this, shortcut, null)
+        val requested = runCatching {
+            val title = page.tab.title
+            val shortcut = ShortcutInfoCompat.Builder(this, url.toString())
+                .setShortLabel(BrowserPolicy.homeShortcutLabel(title, host, 24))
+                .setLongLabel(BrowserPolicy.homeShortcutLabel(title, host, 64))
+                .setIcon(IconCompat.createWithBitmap(picture))
+                .setIntent(Intent(Intent.ACTION_VIEW, Uri.parse(url.toString()), this, MainActivity::class.java))
+                .build()
+            ShortcutManagerCompat.requestPinShortcut(this, shortcut, null)
+        }.getOrDefault(false)
+        if (!requested) notice(L("Die Verknüpfung konnte nicht angefragt werden", "Could not request the Home screen shortcut"))
     }
 
-    private fun pickDocument(intent: Intent, request: Int) {
-        runCatching { startActivityForResult(intent, request) }
-            .onFailure { notice(L("Keine Dateiauswahl auf diesem Gerät", "No file picker on this device")) }
+    private fun pickDocument(intent: Intent, request: Int): Boolean {
+        return runCatching { startActivityForResult(intent, request) }
+            .onFailure { notice(L("Keine Dateiauswahl auf diesem Gerät", "No file picker on this device")) }.isSuccess
+    }
+
+    private fun canChangeHistory(source: BrowserSession): Boolean =
+        session === source && !wiping && !switchingProfile && !isFinishing && !isDestroyed &&
+            !source.current.isPrivate && source.current.opener == null
+
+    private fun pickHistory(source: BrowserSession) {
+        if (!canChangeHistory(source)) return
+        if (historyPick != null || historyReader != null) {
+            notice(L("Der Verlaufsimport läuft bereits.", "A history import is already in progress."))
+            return
+        }
+        AlertDialog.Builder(this).setTitle(L("Verlauf importieren", "Import history"))
+            .setMessage(L(
+                "Beende Brave oder Chrome auf dem Computer und wähle eine Kopie der Datei „History“ des gewünschten Profils. PouBrowser liest Dateien bis 64 MiB ein und behält höchstens die 1.000 neuesten Seiten im Verlauf.",
+                "Quit Brave or Chrome on the computer and choose a copy of the History file for the profile you want. PouBrowser accepts files up to 64 MiB and keeps up to the 1,000 most recent pages in history.",
+            ))
+            .setNegativeButton(L("Abbrechen", "Cancel"), null)
+            .setPositiveButton(L("History-Datei wählen …", "Choose History file …")) { _, _ ->
+                if (!canChangeHistory(source)) return@setPositiveButton
+                historyPick = HistoryPick(source, source.library.historyDeletionGeneration)
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                if (!pickDocument(intent, PICK_HISTORY_IMPORT)) historyPick = null
+            }.show()
+    }
+
+    private fun importHistory(file: Uri, pick: HistoryPick) {
+        val source = pick.session
+        val library = source.library
+        if (!canChangeHistory(source) || pick.deletionGeneration != library.historyDeletionGeneration || historyReader != null) return
+        val existing = library.history.mapNotNull { BrowserPolicy.webUrl(it.url)?.let(::pageKey) }.toSet()
+        val allowsAddress = source.historyImportFilter()
+        val cancellation = CancellationSignal()
+        historyReader = cancellation
+        var timedOut = false
+        val timeout = Runnable {
+            timedOut = true
+            thread(name = "PouBrowser history cancel") { cancellation.cancel() }
+        }
+        main.postDelayed(timeout, 30_000)
+        notice(L("Verlauf wird eingelesen …", "Reading browsing history …"))
+        thread(name = "PouBrowser history import") {
+            val result = runCatching {
+                if (file.scheme != "content") throw IOException("History file is not a document")
+                val descriptor = contentResolver.openAssetFileDescriptor(file, "r", cancellation)
+                    ?: throw IOException("Cannot open history file")
+                descriptor.use { asset ->
+                    asset.createInputStream().use { input ->
+                        ChromiumHistory.read(input, cacheDir, cancellation) { url ->
+                            pageKey(url) !in existing && allowsAddress(url)
+                        }
+                    }
+                }
+            }
+            main.post {
+                main.removeCallbacks(timeout)
+                historyReader = null
+                if (!canChangeHistory(source) || pick.deletionGeneration != library.historyDeletionGeneration) return@post
+                if (timedOut) {
+                    notice(L("Die History-Datei konnte nicht rechtzeitig gelesen werden.", "Reading the History file timed out."))
+                    return@post
+                }
+                val entries = result.getOrNull()
+                if (entries == null || cancellation.isCanceled) {
+                    notice(L("Die History-Datei ließ sich nicht lesen. Wähle eine Datei aus einem beendeten Browser.",
+                        "Could not read the History file. Choose a file from a browser that has been closed."))
+                    return@post
+                }
+                val count = library.importHistory(entries.filter { page ->
+                    BrowserPolicy.webUrl(page.url)?.let(source::allowsRetainingAddress) == true
+                })
+                notice(when (count) {
+                    null -> L("Der Verlauf konnte nicht gespeichert werden.", "The history could not be saved.")
+                    0 -> L("Keine neuen Seiten im Verlauf.", "No new pages in history.")
+                    else -> L("$count Seiten zum Verlauf hinzugefügt.", "Added $count pages to history.")
+                })
+                if (count != null && count > 0) pageChanged()
+            }
+        }
     }
 
     private fun importBookmarks(file: Uri) {
-        val pages = runCatching { contentResolver.openInputStream(file)!!.bufferedReader().use { it.readText() } }
-            .map(BookmarkFile::parse).getOrNull()
-        if (pages == null) {
+        val collection = runCatching {
+            val input = contentResolver.openInputStream(file) ?: error("Cannot open bookmarks")
+            val text = input.bufferedReader(Charsets.UTF_8).use { reader ->
+                val data = StringBuilder()
+                val buffer = CharArray(8192)
+                while (true) {
+                    val count = reader.read(buffer)
+                    if (count < 0) break
+                    check(count > 0 && data.length + count <= 16 * 1024 * 1024) { "Bookmark file is too large" }
+                    data.append(buffer, 0, count)
+                }
+                data.toString()
+            }
+            if (text.trimStart().startsWith('{')) BookmarkFile.parseChromium(text) else BookmarkFile.readHtml(text)
+        }.getOrNull()
+        if (collection == null) {
             notice(L("Die Datei ließ sich nicht lesen", "The file could not be read"))
             return
         }
-        val added = session.library.addBookmarks(pages)
-        notice(L("$added Lesezeichen importiert", "$added bookmarks imported"))
+        val library = session.library
+        val before = library.bookmarkCollection.folders.size
+        val added = library.addBookmarks(collection.pages, collection.folders) ?: run {
+            notice(L("Die Lesezeichen konnten nicht gespeichert werden", "The bookmarks could not be saved"))
+            return
+        }
+        val folders = library.bookmarkCollection.folders.size - before
+        notice(L("$added Lesezeichen und $folders Ordner importiert", "Imported $added bookmarks and $folders folders"))
         pageChanged()
     }
 
     private fun exportBookmarks(file: Uri) {
+        val collection = session.library.bookmarkCollection
         val saved = runCatching {
-            contentResolver.openOutputStream(file, "wt")!!.use { it.write(BookmarkFile.write(session.library.bookmarks).toByteArray()) }
+            contentResolver.openOutputStream(file, "wt")!!.use { it.write(BookmarkFile.write(collection.pages, collection.folders).toByteArray()) }
         }.isSuccess
-        notice(if (saved) L("${session.library.bookmarks.size} Lesezeichen exportiert", "${session.library.bookmarks.size} bookmarks exported")
+        notice(if (saved) L("${collection.pages.size} Lesezeichen und ${collection.folders.size} Ordner exportiert",
+            "Exported ${collection.pages.size} bookmarks and ${collection.folders.size} folders")
             else L("Die Datei ließ sich nicht schreiben", "The file could not be written"))
     }
 
-    /** Settings › Sync: the folder, "Sync now", another folder, stop. As SyncView on iOS, without the password part. */
+    /** Settings › Sync: the folder, "Sync now", another folder, stop. */
     private fun showSync() {
         val folder = sync.folder
         val message = buildString {
@@ -1326,9 +2055,9 @@ class MainActivity : Activity(), BrowserSession.Events {
             if (sync.status.isNotEmpty()) append(sync.status + "\n")
             if (isNotEmpty()) append("\n")
             append(L("Wähle auf jedem Gerät denselben Cloud-Ordner, z. B. in Google Drive oder Dropbox. Abgeglichen werden Lesezeichen, " +
-                "gesperrte Seiten und Ausnahmen. Passwörter bleiben beim Passwortmanager von Android.",
+                "gesperrte Seiten und Ausnahmen. Zugangsdaten aus PouBrowser-Sync importierst du unter Einstellungen → Passwörter.",
                 "Pick the same cloud folder on every device, e.g. in Google Drive or Dropbox. Bookmarks, blocked sites and " +
-                "exceptions are synced. Passwords stay with Android's own password manager."))
+                "exceptions are synced. Import credentials from PouBrowser Sync in Settings → Passwords."))
         }
         val builder = AlertDialog.Builder(this).setTitle(L("Synchronisierung", "Sync")).setMessage(message)
         if (folder == null) builder
@@ -1348,9 +2077,98 @@ class MainActivity : Activity(), BrowserSession.Events {
             .onFailure { notice(L("Keine Ordnerauswahl auf diesem Gerät", "No folder picker on this device")) }
     }
 
+    private fun showSharedTabs() {
+        val source = sync
+        val folder = source.folder ?: return
+        if (!session.canShareTabs) return
+        fun current() = !switchingProfile && !isFinishing && !isDestroyed &&
+            sync === source && source.folder == folder && session.canShareTabs
+        fun write(remove: Boolean) {
+            if (!current()) return
+            source.writeSharedTabs(remove) { saved ->
+                if (current()) notice(when {
+                    !saved -> L("Freigabe konnte nicht geändert werden", "Could not change your shared tabs")
+                    remove -> L("Eigene Freigabe entfernt", "Your shared tabs were removed")
+                    else -> L("Tabs geteilt", "Tabs shared")
+                })
+            }
+        }
+        AlertDialog.Builder(this).setTitle(L("Tabs von anderen Geräten", "Tabs from other devices"))
+            .setMessage(L(
+                "Geteilte Adressen und Pfade sind für alle mit Zugriff auf den Sync-Ordner lesbar. Abfragen und Sprungmarken werden entfernt. Entferne deine Freigabe vor einem Ordnerwechsel, wenn sie dort nicht mehr sichtbar sein soll.",
+                "Shared addresses and paths are readable by anyone with access to the sync folder. Query strings and fragments are removed. Remove your shared tabs before changing folders if they should disappear from the old folder."))
+            .setPositiveButton(L("Geräte anzeigen", "Show devices")) { _, _ ->
+                if (current()) source.readSharedTabs { result ->
+                    if (current()) result.onSuccess { shares -> showSharedTabDevices(shares, ::current) }.onFailure {
+                        notice(L("Geteilte Tabs konnten nicht gelesen werden", "Could not read shared tabs"))
+                    }
+                }
+            }
+            .setNeutralButton(L("Tabs teilen", "Share tabs")) { _, _ -> write(false) }
+            .setNegativeButton(L("Eigene Freigabe entfernen", "Remove my shared tabs")) { _, _ -> write(true) }
+            .show()
+    }
+
+    private fun showSharedTabDevices(loaded: List<Sync.TabShare>, current: () -> Boolean) {
+        val shares = loaded.mapNotNull { share ->
+            val urls = share.urls.filter(session::allowsRetainingAddress)
+            if (urls.isEmpty()) null else share.copy(urls = urls)
+        }
+        if (shares.isEmpty()) {
+            notice(L("Keine geteilten Tabs gefunden", "No shared tabs found"))
+            return
+        }
+        fun title(share: Sync.TabShare) = L("Gerät", "Device") + " " + share.id.toString().take(8)
+        AlertDialog.Builder(this).setTitle(L("Tabs von anderen Geräten", "Tabs from other devices"))
+            .setItems(shares.map(::title).toTypedArray()) { _, index ->
+                if (current()) {
+                    val share = shares[index]
+                    AlertDialog.Builder(this).setTitle(title(share))
+                        .setItems(share.urls.map { it.toString() }.toTypedArray()) { _, item ->
+                            if (current()) session.openSharedTab(share.urls[item])
+                        }
+                        .setNegativeButton(L("Zurück", "Back")) { _, _ -> if (current()) showSharedTabDevices(loaded, current) }
+                        .show()
+                }
+            }
+            .setNegativeButton(L("Fertig", "Done"), null)
+            .show()
+    }
+
+    private fun isDefaultBrowser(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val webLink = Intent(Intent.ACTION_VIEW, Uri.parse("https://example.com")).addCategory(Intent.CATEGORY_BROWSABLE)
+            return webLink.resolveActivity(packageManager)?.packageName == packageName
+        }
+        val roles = getSystemService(RoleManager::class.java) ?: return false
+        return roles.isRoleAvailable(RoleManager.ROLE_BROWSER) && roles.isRoleHeld(RoleManager.ROLE_BROWSER)
+    }
+
+    private fun chooseDefaultBrowser() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val roles = getSystemService(RoleManager::class.java)
+            if (roles != null && roles.isRoleAvailable(RoleManager.ROLE_BROWSER)) {
+                if (roles.isRoleHeld(RoleManager.ROLE_BROWSER)) return
+                val requested = runCatching {
+                    startActivityForResult(roles.createRequestRoleIntent(RoleManager.ROLE_BROWSER), CHOOSE_DEFAULT_BROWSER)
+                }.isSuccess
+                if (requested) return
+            }
+        }
+        runCatching { startActivity(Intent(Settings.ACTION_MANAGE_DEFAULT_APPS_SETTINGS)) }
+            .onFailure { notice(L("Standard-Apps lassen sich auf diesem Gerät nicht öffnen", "Could not open default apps on this device")) }
+    }
+
     @Deprecated("Activity results without AndroidX")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (passwordVault.handleResult(requestCode, resultCode, data)) return
+        if (requestCode == CHOOSE_DEFAULT_BROWSER) {
+            if (resultCode == RESULT_OK && isDefaultBrowser()) {
+                notice(L("PouBrowser ist jetzt dein Standardbrowser", "PouBrowser is now your default browser"))
+            }
+            return
+        }
         if (requestCode == PICK_FILES) {
             val clips = data?.clipData
             val files = if (resultCode != RESULT_OK) null else if (clips != null) Array(clips.itemCount) { clips.getItemAt(it).uri }
@@ -1360,21 +2178,26 @@ class MainActivity : Activity(), BrowserSession.Events {
             return
         }
         val tree = data?.data
+        if (requestCode == PICK_HISTORY_IMPORT) {
+            val pick = historyPick
+            historyPick = null
+            if (resultCode == RESULT_OK) {
+                if (tree != null && pick != null) importHistory(tree, pick)
+                else if (canChangeHistory(session)) notice(L("Wähle die History-Datei im aktuellen Profil erneut.",
+                    "Choose the History file again in the current profile."))
+            }
+            return
+        }
         if (requestCode == PICK_BOOKMARKS_IMPORT && resultCode == RESULT_OK && tree != null) importBookmarks(tree)
         if (requestCode == PICK_BOOKMARKS_EXPORT && resultCode == RESULT_OK && tree != null) exportBookmarks(tree)
         if (requestCode == PICK_SYNC_FOLDER && resultCode == RESULT_OK && tree != null) sync.choose(tree) { if (!isDestroyed) showSync() }
     }
 
     private fun chooseSearchEngine() {
-        val engines = BrowserPolicy.searchEngines
-        AlertDialog.Builder(this)
-            .setTitle(L("Suchmaschine", "Search engine"))
-            .setSingleChoiceItems(engines.map { it.name }.toTypedArray(), engines.indexOf(session.searchEngine)) { dialog, which ->
-                session.searchEngine = engines[which]
-                dialog.dismiss()
-            }
-            .setNegativeButton(L("Abbrechen", "Cancel"), null)
-            .show()
+        val source = session
+        SearchSettingsDialogs(this, source.searchSettings, source.current.isPrivate) {
+            session === source && !wiping && !switchingProfile && !isFinishing && !isDestroyed
+        }.choose()
     }
 
     private fun confirmForget(url: HttpUrl) {
@@ -1522,16 +2345,16 @@ class MainActivity : Activity(), BrowserSession.Events {
             // The script's value comes back as JSON: a string holding the article's JSON, or null.
             val article = runCatching { JSONObject(JSONTokener(result).nextValue() as String) }.getOrNull()
             if (article == null) notice(L("Kein Artikeltext gefunden", "No article text found"))
-            else openReader(page, article, tab.profile)
+            else openReader(page, article, tab)
         }
     }
 
-    private fun openReader(page: HttpUrl, article: JSONObject, profile: String?) {
+    private fun openReader(page: HttpUrl, article: JSONObject, tab: BrowserSession.Tab) {
         fun text(key: String) = if (article.isNull(key)) "" else TextUtils.htmlEncode(article.optString(key).trim())
         fun hex(color: Int) = String.format("#%06X", getColor(color) and 0xFFFFFF)
         val dialog = Dialog(this, R.style.Theme_PouBrowser)
         val reader = WebView(this)
-        profile?.let { WebViewCompat.setProfile(reader, it) }   // a private tab's reader keeps its cookies apart too
+        session.bindWebProfile(reader, tab)
         reader.settings.apply {
             allowFileAccess = false
             allowContentAccess = false
@@ -1565,7 +2388,7 @@ class MainActivity : Activity(), BrowserSession.Events {
             }
         }
         val byline = text("byline").takeIf { it.isNotEmpty() }?.let { "<p class=\"byline\">$it</p>" }.orEmpty()
-        val looks = getSharedPreferences("reader", MODE_PRIVATE)
+        val looks = session.profile.preferences(this, "reader")
         // Text size, colours and font, as in Safari's and Chrome's reader; kept for the next article.
         fun look(): String {
             val (background, ink, muted, link) = when (looks.getString("theme", "default")) {
@@ -1690,12 +2513,15 @@ class MainActivity : Activity(), BrowserSession.Events {
         AlertDialog.Builder(this)
             .setTitle(L("Browserdaten löschen?", "Clear browsing data?"))
             .setMessage(if (session.supportsFullWipe)
-                L("Cookies, Cache, Websitedaten, Verlauf und alle Tabs werden gelöscht.", "Cookies, cache, site data, history and all tabs will be deleted.")
-                else L("Cookies, Cache und Tabs werden gelöscht. WebView aktualisieren für vollständige Bereinigung.", "Cookies, cache and tabs will be deleted. Update WebView for a complete clean-up."))
+                L("Cookies, Cache, Websitedaten, Verlauf und Tabs des aktuellen Profils werden gelöscht.",
+                    "Cookies, cache, site data, history and tabs in the current profile will be deleted.")
+                else L("Cookies, Verlauf und Tabs des aktuellen Profils werden gelöscht. Für die vollständige Bereinigung ist ein WebView-Update nötig.",
+                    "Cookies, history and tabs in the current profile will be deleted. Full clean-up requires a WebView update."))
             .setNegativeButton(L("Abbrechen", "Cancel"), null)
             .setPositiveButton(L("Alles löschen", "Clear everything")) { _, _ ->
                 clearNotice()
                 closeFindBar()
+                passwordVault.invalidate()
                 wiping = true
                 browser.isEnabled = false
                 browser.visibility = View.GONE
@@ -1707,8 +2533,9 @@ class MainActivity : Activity(), BrowserSession.Events {
                     pageChanged()
                     when (result) {
                         BrowserSession.WipeResult.COMPLETE -> notice(L("Browserdaten gelöscht", "Browsing data cleared"))
-                        BrowserSession.WipeResult.PARTIAL -> notice(L("Cookies, Cache und Tabs gelöscht.", "Cookies, cache and tabs cleared."))
-                        BrowserSession.WipeResult.SAVE_FAILED -> notice(L("Tabs konnten nicht dauerhaft gelöscht werden. Bitte erneut versuchen.", "The tabs could not be removed for good. Please try again."))
+                        BrowserSession.WipeResult.PARTIAL -> notice(L("Cookies, Verlauf und Tabs gelöscht.", "Cookies, history and tabs cleared."))
+                        BrowserSession.WipeResult.SAVE_FAILED -> notice(L("Verlauf und Tabs konnten nicht vollständig gelöscht werden. Bitte erneut versuchen.",
+                            "History and tabs could not be fully removed. Please try again."))
                     }
                 }
             }
@@ -1818,26 +2645,181 @@ class MainActivity : Activity(), BrowserSession.Events {
     @Deprecated("Android 12 and earlier")
     override fun onBackPressed() = handleBack()
 
-    private fun handleBack() {
-        if (wiping) return
+    override fun onProvideKeyboardShortcuts(groups: MutableList<KeyboardShortcutGroup>?, menu: Menu?, deviceId: Int) {
+        super.onProvideKeyboardShortcuts(groups, menu, deviceId)
+        if (!::session.isInitialized) return
+        val keys = BrowserShortcuts.bindings
+            .filter { it.action != BrowserAction.PRIVATE_TAB || session.supportsPrivate }
+            .map { KeyboardShortcutInfo(it.title, it.key, it.modifiers) }
+        val characters = BrowserShortcuts.zoomCharacters.map { (key, action) ->
+            KeyboardShortcutInfo(L(action.german, action.english), key, KeyEvent.META_CTRL_ON)
+        }
+        groups?.add(KeyboardShortcutGroup("PouBrowser", keys + characters))
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (!hasFocus) heldShortcuts.clear()
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean =
+        handleBrowserKey(event) || super.dispatchKeyEvent(event)
+
+    override fun dispatchKeyShortcutEvent(event: KeyEvent): Boolean =
+        handleBrowserKey(event) || super.dispatchKeyShortcutEvent(event)
+
+    private fun handleBrowserKey(event: KeyEvent): Boolean {
+        if (!event.isFromSource(InputDevice.SOURCE_KEYBOARD)) return false
+        val pressed = event.deviceId to event.keyCode
+        if (event.action == KeyEvent.ACTION_UP) return heldShortcuts.remove(pressed)
+        if (event.action != KeyEvent.ACTION_DOWN || event.isCanceled) return false
+        if (pressed in heldShortcuts) return true
+        if (event.repeatCount != 0 || !::address.isInitialized || wiping || enteringPip || isInPictureInPictureMode || !hasWindowFocus()) return false
+        val character = if (event.isCtrlPressed && !event.isAltPressed)
+            event.getUnicodeChar(event.metaState and KeyEvent.META_CTRL_MASK.inv()) else 0
+        val shortcut = BrowserShortcuts.find(event.keyCode, event.metaState, character) ?: return false
+        if (shortcut.action == BrowserAction.BACK || shortcut.action == BrowserAction.FORWARD) {
+            // WebView reports true here when an HTML input or contenteditable node has focus.
+            if (currentFocus?.onCheckIsTextEditor() == true) return false
+        }
+        if (!performBrowserShortcut(shortcut)) return false
+        if (hasWindowFocus()) heldShortcuts.add(pressed)
+        return true
+    }
+
+    private fun performBrowserShortcut(shortcut: BrowserShortcut): Boolean {
+        val action = shortcut.action
+        if (action == BrowserAction.DISMISS) {
+            if (dismissBrowserLayer(stopPickerFirst = true)) return true
+            if (session.current.progress >= 100) return false
+            session.activeView.stopLoading()
+            return true
+        }
+        if (inFullscreen || (showingTabs || openingTabs) && !action.worksInTabOverview) return false
+        val tab = session.current
+        when (action) {
+            BrowserAction.ADDRESS -> {
+                closeOverview()
+                closeFindBar()
+                focusAddress(showKeyboard = false)
+            }
+            BrowserAction.NEW_TAB, BrowserAction.PRIVATE_TAB -> {
+                if (action == BrowserAction.PRIVATE_TAB && !session.supportsPrivate) return false
+                prepareKeyboardTabChange()
+                if (action == BrowserAction.PRIVATE_TAB) session.newPrivateTab() else session.newTab()
+                focusAddress(showKeyboard = false)
+            }
+            BrowserAction.CLOSE_TAB -> {
+                prepareKeyboardTabChange()
+                session.close(tab)
+            }
+            BrowserAction.REOPEN_TAB -> if (session.hasClosedTabs) {
+                prepareKeyboardTabChange()
+                session.reopenClosedTab()
+            }
+            BrowserAction.NEXT_TAB, BrowserAction.PREVIOUS_TAB, BrowserAction.NUMBERED_TAB -> {
+                val tabs = session.tabs
+                val target = shortcut.tabIndex(tabs.indexOf(tab), tabs.size)?.let(tabs::get)
+                if (target != null) {
+                    prepareKeyboardTabChange()
+                    if (target !== tab) session.select(target)
+                }
+            }
+            BrowserAction.TAB_OVERVIEW -> {
+                if (showingTabs) overview.focusSearch()
+                else {
+                    focusTabSearch = true
+                    openOverview()
+                }
+            }
+            BrowserAction.BACK -> session.goHistory(-1)
+            BrowserAction.FORWARD -> session.goHistory(1)
+            BrowserAction.RELOAD -> session.reload()
+            BrowserAction.FIND, BrowserAction.FIND_NEXT, BrowserAction.FIND_PREVIOUS -> {
+                closeOverview()
+                if (action == BrowserAction.FIND || findBar.visibility != View.VISIBLE || findInput.text.isEmpty()) openFindBar(showKeyboard = false)
+                else session.activeView.findNext(action == BrowserAction.FIND_NEXT)
+            }
+            BrowserAction.BOOKMARK -> tab.address?.let { url ->
+                if (!session.library.isBookmarked(url)) {
+                    session.library.toggleBookmark(url, tab.title)
+                    notice(L("Lesezeichen hinzugefügt", "Bookmark added"))
+                }
+            }
+            BrowserAction.BOOKMARKS, BrowserAction.HISTORY -> {
+                closeOverview()
+                showLibrary(history = action == BrowserAction.HISTORY)
+            }
+            BrowserAction.DOWNLOADS -> openDownloads()
+            BrowserAction.PRINT -> if (tab.committed != null) printPage()
+            BrowserAction.ZOOM_IN -> session.changeZoom(10)
+            BrowserAction.ZOOM_OUT -> session.changeZoom(-10)
+            BrowserAction.ZOOM_RESET -> session.changeZoom(0)
+            BrowserAction.DEVELOPER_TOOLS -> {
+                closeOverview()
+                if (devTools.visibility == View.VISIBLE) closeDevTools() else openDevTools()
+            }
+            BrowserAction.CONSOLE, BrowserAction.INSPECT, BrowserAction.SOURCE -> {
+                closeOverview()
+                openDevTools()
+                when (action) {
+                    BrowserAction.CONSOLE -> devTools.showConsole()
+                    BrowserAction.INSPECT -> devTools.inspect()
+                    else -> devTools.showSource()
+                }
+            }
+            BrowserAction.DISMISS -> return false
+        }
+        return true
+    }
+
+    private fun prepareKeyboardTabChange() {
+        closeOverview()
+        endEditing()
+        closeFindBar()
+        clearNotice()
+    }
+
+    private fun dismissBrowserLayer(stopPickerFirst: Boolean = false): Boolean {
         when {
             inFullscreen -> hideFullscreen()
-            showingTabs -> closeOverview()
+            showingTabs || openingTabs -> closeOverview()
             findBar.visibility == View.VISIBLE -> closeFindBar()
-            devTools.visibility == View.VISIBLE -> closeDevTools()
+            devTools.visibility == View.VISIBLE -> if (!stopPickerFirst || !devTools.stopPicking()) closeDevTools()
             address.hasFocus() -> endEditing()
-            session.goBack() -> clearNotice()
-            // Like Chrome: to the background, not closed. finish() would end private tabs and every back stack.
-            else -> moveTaskToBack(true)
+            else -> return false
         }
+        return true
+    }
+
+    private fun handleBack() {
+        if (wiping || dismissBrowserLayer()) return
+        if (session.goBack()) clearNotice()
+        // Like Chrome: to the background, not closed. finish() would end private tabs and every back stack.
+        else moveTaskToBack(true)
     }
 
     override fun onStart() {
         super.onStart()
+        browserStarted = true
+        session.downloads.onFinished = downloadFinished
         sync.run()   // other devices may have written while the app was away
     }
 
+    override fun onPostResume() {
+        super.onPostResume()
+        passwordVault.resumed()
+    }
+
+    override fun onPause() {
+        passwordVault.paused()
+        super.onPause()
+    }
+
     override fun onStop() {
+        browserStarted = false
+        sitePermissionDialog?.dismiss()
+        if (session.downloads.onFinished === downloadFinished) session.downloads.onFinished = null
         if (!wiping) session.save()
         super.onStop()
     }
@@ -1874,7 +2856,7 @@ class MainActivity : Activity(), BrowserSession.Events {
     }
 
     override fun mediaChanged() {
-        if (isDestroyed) return
+        if (switchingProfile || isDestroyed) return
         val tab = session.mediaTab
         MediaService.player = tab?.let {
             object : MediaService.Player {
@@ -1889,12 +2871,25 @@ class MainActivity : Activity(), BrowserSession.Events {
     }
 
     override fun onDestroy() {
+        passwordVault.close()
+        historyPick = null
+        historyReader?.let { reader -> thread(name = "PouBrowser history cancel") { reader.cancel() } }
+        recentlyClosedDialog?.dismiss()
+        siteConnectionDialog?.dismiss()
+        sitePermissionDialog?.dismiss()
+        val answer = permissionAnswer
+        permissionAnswer = null
+        answer?.invoke(false)
+        downloadsDialog?.dismiss()
+        downloadsDialog = null
         MediaService.player = null
         MediaService.update(this)
         main.removeCallbacksAndMessages(null)
         findingView?.setFindListener(null)
         findingView = null
         hideFullscreen()
+        devTools.destroy()
+        sync.close()
         session.destroy()
         super.onDestroy()
     }
@@ -1908,5 +2903,8 @@ class MainActivity : Activity(), BrowserSession.Events {
         const val PICK_BOOKMARKS_IMPORT = 43
         const val PICK_BOOKMARKS_EXPORT = 44
         const val SITE_PERMISSION = 45
+        const val CHOOSE_DEFAULT_BROWSER = 46
+        const val PICK_HISTORY_IMPORT = 47
+        const val HISTORY_PICK_PROFILE = "historyPickProfile"
     }
 }

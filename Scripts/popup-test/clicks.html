@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Klick- und Kontextmenü-Test</title>
+<style>
+body { font: 1.1rem system-ui; margin: 2rem; }
+a, button { display: inline-block; padding: 0.6rem; }
+</style>
+<h1>Klick- und Kontextmenü-Test</h1>
+<ul>
+  <li><a href="/page2.html">Normaler Link im aktuellen Tab</a></li>
+  <li><a href="/page2.html" target="_blank" rel="noopener">Gleiche Website im neuen Tab</a></li>
+  <li><a href="http://127.0.0.1:8765/page2.html" target="_blank" rel="noopener">Anderer Host im neuen Tab</a></li>
+  <li><a href="/clicks.html" download="klicktest.html">Verlinkte Datei herunterladen</a></li>
+  <li><a href="/page2.html?utm_source=fixture#test">Adresse mit Tracking-Parameter</a></li>
+</ul>
+<p>Neutraler Text für Rechtsklick, Auswahl und Kopieren.</p>
+<img src="/click-icon.svg" width="72" height="72" alt="Testbild für das Kontextmenü">
+<input type="text" value="Text im Eingabefeld" aria-label="Test-Eingabefeld">
+</html>

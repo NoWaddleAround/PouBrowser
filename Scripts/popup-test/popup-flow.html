@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Popup request test</title>
+<h1>Popup request test</h1>
+<button id="open">Open an authentication popup</button>
+<button id="keep-open">Open a popup that stays open</button>
+<output id="result" role="status">Waiting for popup</output>
+<form action="/popup-flow-post" method="post" target="_blank">
+  <input type="hidden" name="proof" value="original-request">
+  <button>Submit POST in a new tab</button>
+</form>
+<a href="mailto:popup-test@example.invalid" target="_blank">Try an external popup</a>
+<script>
+  const result = document.querySelector('#result');
+  let popup;
+  document.querySelector('#open').addEventListener('click', () => {
+    result.textContent = 'Waiting for popup';
+    popup = window.open('about:blank', 'pou-popup-test');
+    if (popup) popup.location.href = '/popup-flow.html?child';
+  });
+  document.querySelector('#keep-open').addEventListener('click', () => {
+    window.open('/popup-flow.html?persistent', 'pou-persistent-popup-test');
+  });
+  if (location.search === '?child') {
+    document.body.textContent = window.opener ? 'Opener present' : 'Missing opener';
+    if (window.opener) {
+      window.opener.postMessage('pou-popup-complete', location.origin);
+      window.close();
+    }
+  } else if (location.search === '?persistent') {
+    document.title = window.opener ? 'Popup-only title' : 'Regular visit title';
+    document.body.textContent = document.title;
+  } else if (location.search === '') {
+    addEventListener('message', event => {
+      if (event.origin === location.origin && event.source === popup && event.data === 'pou-popup-complete') {
+        result.textContent = 'Popup reported back to its opener';
+      }
+    });
+    addEventListener('load', () => window.open('/popup-flow.html?unsolicited'));
+  }
+</script>
+</html>

@@ -1,8 +1,9 @@
 build/
 xcuserdata/
 .DS_Store
-# Research notes and screenshots stay local; the Windows guide is shared.
+# Research notes and screenshots stay local. The platform guides are shared.
 Docs/*
 !Docs/Windows.md
+!Docs/PouBrowser-Mac-Plan.md
 build-mac/
 build-device/

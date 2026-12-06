@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Website permissions test</title>
+<h1>Website permissions test</h1>
+<button id="camera">Camera</button>
+<button id="microphone">Microphone</button>
+<button id="both">Camera and microphone</button>
+<button id="location">Location</button>
+<button id="stop">Stop capture</button>
+<button id="navigate">Navigate in 3 seconds</button>
+<p id="status" role="status">Idle</p>
+<script>
+    const report = text => document.querySelector('#status').textContent = text;
+    let active;
+    function stop() {
+        active?.getTracks().forEach(track => track.stop());
+        active = undefined;
+        report('Stopped');
+    }
+    async function capture(video, audio) {
+        stop();
+        report('Requesting');
+        try {
+            active = await navigator.mediaDevices.getUserMedia({ video, audio });
+            active.getTracks().forEach(track => track.addEventListener('ended', () => report('Capture ended')));
+            report('Capture active');
+        } catch (error) {
+            report(error.name);
+        }
+    }
+    document.querySelector('#camera').onclick = () => capture(true, false);
+    document.querySelector('#microphone').onclick = () => capture(false, true);
+    document.querySelector('#both').onclick = () => capture(true, true);
+    document.querySelector('#location').onclick = () => navigator.geolocation.getCurrentPosition(
+        () => report('Location granted'), error => report(`Location declined (${error.code})`));
+    document.querySelector('#stop').onclick = stop;
+    document.querySelector('#navigate').onclick = () => {
+        report('Navigation scheduled');
+        setTimeout(() => { location.href = '/page2.html?permissions-test=1'; }, 3000);
+    };
+    if (!location.search) {
+        const frame = document.createElement('iframe');
+        frame.title = 'Embedded permission request';
+        frame.allow = 'camera; microphone; geolocation';
+        frame.src = '?frame=1';
+        document.body.append(frame);
+    }
+</script>
+</html>

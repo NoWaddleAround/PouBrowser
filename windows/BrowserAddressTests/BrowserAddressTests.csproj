@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../PouBrowser/BrowserAddress.cs" Link="BrowserAddress.cs" />
+    <Compile Include="../PouBrowser/BrowserLaunchMessage.cs" Link="BrowserLaunchMessage.cs" />
+    <Compile Include="../PouBrowser/BrowserSearchSettings.cs" Link="BrowserSearchSettings.cs" />
+  </ItemGroup>
+</Project>

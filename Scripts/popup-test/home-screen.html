@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="manifest" href="home-screen.webmanifest">
+<title>PouBrowser Home Screen test</title>
+<h1>Home Screen test</h1>
+<p id="mode"></p>
+<p><a href="page2.html">Open a page without a manifest</a></p>
+<script>
+    const standalone = matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+    document.querySelector('#mode').textContent = standalone ? 'Standalone web app' : 'Browser tab';
+</script>
+</html>

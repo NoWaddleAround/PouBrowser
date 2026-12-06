@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Console test</title>
+<h1>Console test</h1>
+<p><button id="log">Write test messages</button></p>
+<p><a href="console.html?page=second">Open the second document</a></p>
+<script>
+    function consoleResultForClearTest() {
+        const until = performance.now() + 650;
+        while (performance.now() < until) { /* Give the native console time to clear before receiving the result. */ }
+        return 'Delayed console result';
+    }
+    function log() {
+        const page = location.search ? 'second' : 'first';
+        console.log(`${page} log`);
+        console.info(`${page} info`);
+        console.warn(`${page} warning`);
+        console.error(`${page} error`);
+        console.debug(`${page} debug`);
+    }
+    document.querySelector('#log').addEventListener('click', log);
+    log();
+</script>
+</html>
