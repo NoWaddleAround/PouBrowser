@@ -17,6 +17,7 @@ public partial class App : Application
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PouBrowser");
     private readonly HashSet<MainWindow> windows = new();
     private readonly Dictionary<Guid, BrowserHistory> histories = new();
+    private readonly Dictionary<Guid, BrowserHttpsMode> httpsModes = new();
     private Task<CoreWebView2Environment>? environment;
     private readonly CancellationTokenSource launchShutdown = new();
     private Mutex? launchOwner;
@@ -37,6 +38,16 @@ public partial class App : Application
 
     internal BrowserSearchSettings SearchFor(BrowserProfile profile) =>
         new(Path.Combine(DataFolder, "Search", profile.Id.ToString("N") + ".txt"));
+
+    internal BrowserHttpsMode HttpsModeFor(BrowserProfile profile)
+    {
+        if (!httpsModes.TryGetValue(profile.Id, out var mode))
+        {
+            mode = BrowserHttpsMode.Load(Path.Combine(DataFolder, "Https", profile.Id.ToString("N") + ".enabled"));
+            httpsModes.Add(profile.Id, mode);
+        }
+        return mode;
+    }
 
     internal BrowserHistory HistoryFor(BrowserProfile profile)
     {

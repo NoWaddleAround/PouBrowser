@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>HTTPS navigation test</title>
+<h1>HTTPS navigation test</h1>
+<p>Serve this page at http://127.0.0.1:8765 and map insecure.poubrowser.test to 127.0.0.1 in the test machine's hosts file.</p>
+<ul>
+  <li><a href="http://insecure.poubrowser.test:8765/ad.html?https-mode-link">Open an HTTP link</a></li>
+  <li><a href="http://insecure.poubrowser.test:8765/ad.html?https-mode-popup" target="_blank">Open an HTTP popup</a></li>
+  <li><a href="/https-mode-redirect">Follow a redirect to HTTP</a></li>
+  <li><a href="http://insecure.poubrowser.test:8765/ad.html?https-mode-frame" target="fixture">Load an HTTP frame</a></li>
+</ul>
+<form method="post" action="http://insecure.poubrowser.test:8765/popup-flow-post">
+  <input type="hidden" name="proof" value="original-request">
+  <button type="submit">Submit an HTTP form</button>
+</form>
+<iframe name="fixture" title="HTTP frame test result"></iframe>
+</html>

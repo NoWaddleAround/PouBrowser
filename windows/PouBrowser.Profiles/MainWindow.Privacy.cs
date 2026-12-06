@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -8,7 +9,24 @@ namespace PouBrowser;
 
 public sealed partial class MainWindow
 {
+    private const string HttpsRequiredMessage = "An insecure HTTP page was blocked. HTTPS is required in this window.";
     private bool showingPrivacyDialog;
+
+    private void RefreshWindowPrivacyMenu(object sender, object args) =>
+        RequireHttpsItem.IsChecked = httpsMode.Enabled;
+
+    private void ToggleHttpsMode(object sender, RoutedEventArgs args)
+    {
+        try
+        {
+            httpsMode.SetEnabled(RequireHttpsItem.IsChecked);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            RequireHttpsItem.IsChecked = httpsMode.Enabled;
+            SelectedTab?.ShowStatus("Could not save this profile's HTTPS setting.");
+        }
+    }
 
     private async void OpenTrackingPrevention(object sender, RoutedEventArgs args)
     {

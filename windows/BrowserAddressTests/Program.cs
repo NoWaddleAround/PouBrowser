@@ -31,6 +31,57 @@ foreach (var (input, expected) in cases)
 
 Console.WriteLine($"{cases.Length} address navigation cases passed.");
 
+var httpsCases = new (string Input, string Expected, bool BlockWebsiteNavigation)[]
+{
+    ("http://example.test/a?x=a%2Bb#part", "https://example.test/a?x=a%2Bb#part", true),
+    ("http://example.test:80/", "https://example.test/", true),
+    ("http://example.test/a%7E?x=%7e#%41", "https://example.test/a%7E?x=%7e#%41", true),
+    ("http://[2001:db8::1]:80/", "https://[2001:db8::1]/", true),
+    ("http://example.test:8080/a", "https://example.test:8080/a", true),
+    ("https://example.test/", "https://example.test/", false),
+    ("http://localhost:8765/", "http://localhost:8765/", false),
+    ("http://127.0.0.1:8765/", "http://127.0.0.1:8765/", false),
+    ("http://[::1]:8765/", "http://[::1]:8765/", false),
+    ("http://loopback/", "https://loopback/", true),
+    ("http://localhost.example/", "https://localhost.example/", true),
+};
+
+foreach (var (input, expected, block) in httpsCases)
+{
+    var address = BrowserAddress.WebUrl(input)!;
+    Check(BrowserAddress.UseHttpsForGet(address).OriginalString == expected, $"Unexpected HTTPS destination for {input}");
+    Check(BrowserAddress.IsInsecureNavigation(input) == block, $"Unexpected navigation policy for {input}");
+}
+
+Check(BrowserAddress.IsInsecureNavigation("http://name:secret@localhost/"),
+    "Credentials must not qualify an HTTP request for the loopback exception");
+Console.WriteLine($"{httpsCases.Length} HTTPS-mode address cases passed.");
+
+var httpsPreferences = Directory.CreateTempSubdirectory("poubrowser-https-tests-");
+try
+{
+    var workPath = Path.Combine(httpsPreferences.FullName, "work.enabled");
+    var personalPath = Path.Combine(httpsPreferences.FullName, "personal.enabled");
+    var work = BrowserHttpsMode.Load(workPath);
+    Check(!work.Enabled, "New profiles preserve HTTP compatibility by default");
+    work.SetEnabled(true);
+    Check(BrowserHttpsMode.Load(workPath).Enabled, "HTTPS mode is restored for the same profile");
+    Check(!BrowserHttpsMode.Load(personalPath).Enabled, "HTTPS mode stays isolated by profile");
+
+    var privateWindow = work.ForPrivateWindow();
+    Check(privateWindow.Enabled, "Private windows inherit the profile's HTTPS mode");
+    privateWindow.SetEnabled(false);
+    Check(!privateWindow.Enabled && work.Enabled && BrowserHttpsMode.Load(workPath).Enabled,
+        "Changing a private window does not change the regular preference");
+
+    work.SetEnabled(false);
+    Check(!BrowserHttpsMode.Load(workPath).Enabled, "Turning HTTPS mode off persists");
+}
+finally
+{
+    httpsPreferences.Delete(recursive: true);
+}
+
 var permissionOrigins = new (string Input, string? Expected)[]
 {
     ("https://Example.test:443/path?token=fixture#marker", "https://example.test"),

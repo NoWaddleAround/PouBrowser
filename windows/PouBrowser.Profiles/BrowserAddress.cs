@@ -105,6 +105,27 @@ internal static class BrowserAddress
         return authority.Contains('@') ? null : address;
     }
 
+    internal static bool IsInsecureNavigation(string address) =>
+        address.AsSpan().TrimStart().StartsWith("http:", StringComparison.OrdinalIgnoreCase) && PermissionOrigin(address) is null;
+
+    internal static Uri UseHttpsForGet(Uri address)
+    {
+        if (!IsInsecureNavigation(address.OriginalString)) return address;
+        const string prefix = "http://";
+        var original = address.OriginalString.Trim();
+        if (!original.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)) return address;
+
+        // Preserve the supplied host and escaped URL rather than reserializing the Uri.
+        var authority = original.AsSpan(prefix.Length);
+        var end = authority.IndexOfAny('/', '?', '#');
+        if (end >= 0) authority = authority[..end];
+        var port = authority.LastIndexOf(':');
+        if (address.IsDefaultPort && port > authority.LastIndexOf(']') && port >= 0)
+            original = original.Remove(prefix.Length + port, authority.Length - port);
+
+        return new Uri("https" + original["http".Length..], UriKind.Absolute);
+    }
+
     internal static string? SessionAddress(string? input)
     {
         if (input is null) return null;

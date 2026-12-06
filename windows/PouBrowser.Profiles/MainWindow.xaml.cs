@@ -23,6 +23,7 @@ public sealed partial class MainWindow : Window
     private readonly BrowserHistory? history;
     private readonly BrowserSession? session;
     private readonly BrowserSearchSettings search;
+    private readonly BrowserHttpsMode httpsMode;
     private readonly bool isPrivate;
     private BrowserTab? lastSelectedRegularTab;
     private Task? reopeningClosedTab;
@@ -40,6 +41,8 @@ public sealed partial class MainWindow : Window
         session = isPrivate ? null : app.SessionFor(profile);
         search = app.SearchFor(profile);
         this.isPrivate = isPrivate;
+        var profileHttpsMode = app.HttpsModeFor(profile);
+        httpsMode = isPrivate ? profileHttpsMode.ForPrivateWindow() : profileHttpsMode;
         InitializeComponent();
         if (isPrivate)
         {
@@ -64,8 +67,9 @@ public sealed partial class MainWindow : Window
             lastSelectedRegularTab = (BrowserTab)Tabs.TabItems[saved.Selected];
             Tabs.SelectedItem = lastSelectedRegularTab;
             // A closing process may have saved the new tab before its acknowledgement reached the sender.
-            if (recoveredLaunch && initialAddress is not null &&
-                string.Equals(lastSelectedRegularTab.SessionAddress, initialAddress.OriginalString, StringComparison.Ordinal))
+            if (recoveredLaunch && initialAddress is not null && lastSelectedRegularTab.SessionAddress is { } savedTarget &&
+                (string.Equals(savedTarget, initialAddress.OriginalString, StringComparison.Ordinal) ||
+                 string.Equals(savedTarget, BrowserGetTarget(initialAddress), StringComparison.Ordinal)))
                 initialAddress = null;
         }
         if (initialAddress is not null || Tabs.TabItems.Count == 0) AddTab(initialAddress: initialAddress);
@@ -184,7 +188,8 @@ public sealed partial class MainWindow : Window
                     ConfigureRequestFilter(tab, core);
                     tab.Core = core;
                     tab.ObserveAudio(core);
-                    if (tab.SessionAddress is { } address) core.Navigate(address);
+                    if (tab.SessionAddress is { } text && BrowserAddress.WebUrl(text) is { } address)
+                        NavigateFromBrowser(tab, address);
                     else OpenStartPage(tab);
                 }
                 ready = core;
@@ -223,7 +228,9 @@ public sealed partial class MainWindow : Window
         Uri? latestTarget = null;
         core.NavigationStarting += (_, args) =>
         {
-            args.Cancel = BrowserAddress.WebUrl(args.Uri) is null && args.Uri != "about:blank";
+            var destination = BrowserAddress.WebUrl(args.Uri);
+            var insecure = httpsMode.Enabled && BrowserAddress.IsInsecureNavigation(args.Uri);
+            args.Cancel = insecure || (destination is null && args.Uri != "about:blank");
             if (!args.Cancel)
             {
                 if (args.Uri != "about:blank") tab.ShowWebPage();
@@ -234,7 +241,7 @@ public sealed partial class MainWindow : Window
                 if (SelectedTab == tab) RefreshButtons();
             }
             else if (latestNavigation == args.NavigationId) latestNavigation = null;
-            tab.ShowStatus(args.Cancel ? "This address cannot open in PouBrowser." : "");
+            tab.ShowStatus(insecure ? HttpsRequiredMessage : args.Cancel ? "This address cannot open in PouBrowser." : "");
         };
         core.LaunchingExternalUriScheme += (_, args) => args.Cancel = true;
         core.ServerCertificateErrorDetected += (_, args) => args.Action = CoreWebView2ServerCertificateErrorAction.Cancel;
@@ -298,8 +305,18 @@ public sealed partial class MainWindow : Window
             CoreWebView2WebResourceRequestSourceKinds.Document);
         core.WebResourceRequested += (_, args) =>
         {
-            if (tab.Closed || !tab.BlockAds || args.ResourceContext == CoreWebView2WebResourceContext.Document ||
-                BrowserPolicy.WebUrl(core.Source) is not { } page ||
+            if (tab.Closed) return;
+            if (args.ResourceContext == CoreWebView2WebResourceContext.Document)
+            {
+                // WebView2 may start a GET while NavigationStarting is still being handled.
+                if (httpsMode.Enabled && BrowserAddress.IsInsecureNavigation(args.Request.Uri))
+                {
+                    args.Response = core.Environment.CreateWebResourceResponse(null, 403, "HTTPS required", "Cache-Control: no-store");
+                }
+                return;
+            }
+
+            if (!tab.BlockAds || BrowserPolicy.WebUrl(core.Source) is not { } page ||
                 BrowserPolicy.WebUrl(args.Request.Uri) is not { } url) return;
 
             var headers = args.Request.Headers;
@@ -312,8 +329,16 @@ public sealed partial class MainWindow : Window
     private async Task OpenPopupAsync(BrowserTab opener, CoreWebView2NewWindowRequestedEventArgs args)
     {
         args.Handled = true;
-        if (opener.Closed || !args.IsUserInitiated ||
-            (args.Uri != "about:blank" && BrowserAddress.WebUrl(args.Uri) is null)) return;
+        if (opener.Closed || !args.IsUserInitiated) return;
+        if (args.Uri != "about:blank")
+        {
+            if (BrowserAddress.WebUrl(args.Uri) is null) return;
+            if (httpsMode.Enabled && BrowserAddress.IsInsecureNavigation(args.Uri))
+            {
+                opener.ShowStatus(HttpsRequiredMessage);
+                return;
+            }
+        }
 
         var deferral = args.GetDeferral();
         BrowserTab? popup = null;
@@ -414,11 +439,29 @@ public sealed partial class MainWindow : Window
 
     private void OpenAddress(BrowserTab tab, Uri address)
     {
-        if (tab.Core is not { } core) return;
-        core.Navigate(address.AbsoluteUri);
-        if (session is not null && !tab.IsPopup) tab.SessionAddress = address.AbsoluteUri;
+        if (NavigateFromBrowser(tab, address)) tab.View.Focus(FocusState.Programmatic);
+    }
+
+    private bool NavigateFromBrowser(BrowserTab tab, Uri address)
+    {
+        if (tab.Core is not { } core) return false;
+        if (BrowserGetTarget(address) is not { } target)
+        {
+            tab.ShowStatus(HttpsRequiredMessage);
+            return false;
+        }
+
+        core.Navigate(target);
+        if (session is not null && !tab.IsPopup) tab.SessionAddress = target;
         tab.ShowWebPage();
-        tab.View.Focus(FocusState.Programmatic);
+        return true;
+    }
+
+    private string? BrowserGetTarget(Uri address)
+    {
+        var destination = httpsMode.Enabled ? BrowserAddress.UseHttpsForGet(address) : address;
+        if (httpsMode.Enabled && BrowserAddress.IsInsecureNavigation(destination.OriginalString)) return null;
+        return BrowserAddress.SessionAddress(destination.OriginalString) ?? destination.AbsoluteUri;
     }
 
     private void AddressKeyDown(object sender, KeyRoutedEventArgs args)

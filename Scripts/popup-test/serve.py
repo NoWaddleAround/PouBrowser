@@ -27,6 +27,10 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.wfile.write(b'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 72"><circle cx="36" cy="36" r="31" fill="#17785e"/></svg>')
         elif self.path.partition('?')[0] == '/page2.html':
             time.sleep(1.5); super().do_GET()   # slow, so the hijack in test 9 lands mid-load
+        elif self.path == '/https-mode-redirect':
+            self.send_response(302)
+            self.send_header('Location', 'http://insecure.poubrowser.test:8765/ad.html?https-mode-redirect')
+            self.end_headers()
         elif self.path == '/performance-redirect':
             self.send_response(302)
             self.send_header('Location', '/performance.html?fixture-navigation')

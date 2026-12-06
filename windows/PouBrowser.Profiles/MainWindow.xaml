@@ -50,7 +50,7 @@
             </SplitButton>
             <SplitButton Grid.Column="9" Content="New window" Click="OpenWindow">
                 <SplitButton.Flyout>
-                    <MenuFlyout>
+                    <MenuFlyout Opening="RefreshWindowPrivacyMenu">
                         <MenuFlyoutItem Text="New regular window" Click="OpenRegularWindow" />
                         <MenuFlyoutItem Text="New private window" KeyboardAcceleratorTextOverride="Ctrl+Shift+N" Click="OpenPrivateWindow" />
                         <MenuFlyoutItem x:Name="ReopenClosedTabItem" Text="Reopen closed tab"
@@ -63,6 +63,8 @@
                             <MenuFlyoutItem Text="Open tab share…" Click="ImportSharedTabs" />
                             <MenuFlyoutItem Text="Export tabs in this window…" Click="ExportSharedTabs" />
                         </MenuFlyoutSubItem>
+                        <ToggleMenuFlyoutItem x:Name="RequireHttpsItem" Text="Require HTTPS for pages"
+                                              Click="ToggleHttpsMode" />
                         <ToggleMenuFlyoutItem x:Name="BlockAdsInTabItem" Text="Block ads and trackers in this tab"
                                               Click="ToggleAdBlockingInTab" />
                         <MenuFlyoutSubItem x:Name="PrivacyMenu" Text="Privacy">

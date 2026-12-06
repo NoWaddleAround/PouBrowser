@@ -6,6 +6,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../PouBrowser.Profiles/BrowserAddress.cs" Link="BrowserAddress.cs" />
+    <Compile Include="../PouBrowser.Profiles/BrowserHttpsMode.cs" Link="BrowserHttpsMode.cs" />
     <Compile Include="../PouBrowser.Profiles/BrowserLaunchMessage.cs" Link="BrowserLaunchMessage.cs" />
     <Compile Include="../PouBrowser.Profiles/BrowserSearchSettings.cs" Link="BrowserSearchSettings.cs" />
   </ItemGroup>
