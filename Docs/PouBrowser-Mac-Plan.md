@@ -15,6 +15,18 @@ Pro Plattform sind Build, automatisierte Tests, Geräte- oder Desktop-UI und Rel
 
 Das Windows-Target nutzt WebView2. Microsoft dokumentiert profilbezogene Website-Berechtigungen, Tracking-Schutz, lokale entpackte Erweiterungen und Zugriff auf das Chrome DevTools Protocol. Vor der Release-Abnahme in einem Windows-Testbuild getrennte Cookies und Site-Regeln für zwei Profile, einen privaten Tab, eine lokale Erweiterung und den Inspector für den gewählten Tab nachweisen. Zusätzlich Passkey-Registrierung und -Anmeldung, Wiedergabe mit DRM und Anbieter-Login mit Popup prüfen. [Windows-Buildanleitung](Windows.md) · [WebView2-API-Übersicht](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/overview-features-apis) · [WebView2-Profil-API](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/winrt/microsoft_web_webview2_core/corewebview2profile?view=webview2-winrt-1.0.3405.78)
 
+### Build- und Startprüfung des GitHub-Stands am 6. Dezember 2026
+
+Geprüfter Commit `55e8355`. Die Verzeichnisse `ios/` und `android/` stimmen bytegenau mit `main` bei `6899454` überein. Beide Apple-Builds liefen mit Xcode 27.2 im Debug-Schema `Ruhe`, ohne Vertriebssignatur und mit den in `Package.resolved` festgelegten Paketrevisionen. Das Build-Plugin `GenerateVersion` wurde für diesen Lauf anhand der gepinnten Quelle geprüft.
+
+| Plattform | Nachweis | Ausstehend |
+| --- | --- | --- |
+| macOS | `xcodebuild` erstellt das vollständige App-Bundle für ARM64 und x86_64. Die gepackte Inspector-Ressource stimmt mit der Quelle überein. Eine separat ad hoc signierte Kopie mit eigener Bundle-ID öffnet ein Fenster. | Der isolierte Fensterstart lieferte keinen Nachweis für das Laden der Testseite. Browserbedienung, Vertriebssignatur und Notarisierung bleiben offen. |
+| iOS | `xcodebuild` erstellt das Simulator-Bundle für ARM64 und x86_64. Auf einem neuen iPhone-17e-Simulator mit iOS 27.2 geöffnet. Die lokale Testseite `dom-search.html` und beide Frames liefern HTTP 200 und sind im Browser sichtbar. | Gerät, vollständige Funktionsabnahme, Standardbrowser-Berechtigung im Vertriebsprofil und App Store. |
+| Android | `./gradlew --offline testDebugUnitTest assembleDebug` erfolgreich. 102 Tests in 18 Suiten, ohne Fehler oder übersprungene Tests. APK-Signatur mit `apksigner` geprüft. Der neue API-36-ARM64-Emulator startete die App und lud dieselbe Seite und beide Frames. | Physisches Gerät, vollständige Funktionsabnahme und Prüfung der Release-Signatur, Installation und Aktualisierung. |
+
+Fünf direkte Swift-Prüfungen decken Browserlinks, Website-Ursprung und Berechtigungen, Netzwerkansicht, Suchmaschinen und Tab-Gruppen ab. Drei JavaScript-Prüfprogramme bestanden für Kontextmenü und Download-Weitergabe, Element-Inspektor sowie Passwortfüllung. Die mobilen Starttests prüfen Darstellung und Navigation zu einer lokalen Seite im jeweiligen WebView.
+
 ### Verifikation am 6. Dezember 2026
 
 | Prüfung | Nachweis | Ausstehend |
