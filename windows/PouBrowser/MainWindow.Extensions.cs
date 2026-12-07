@@ -5,6 +5,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media.Imaging;
 using Microsoft.Web.WebView2.Core;
+using Microsoft.Windows.Storage.Pickers;
 using static PouBrowser.BrowserPolicy;
 
 namespace PouBrowser;
@@ -19,6 +20,7 @@ public sealed partial class MainWindow
     static readonly string extensionFolder = Path.Combine(App.DataFolder, "Extensions");
     IReadOnlyList<CoreWebView2BrowserExtension> extensions = [];
     CoreWebView2Profile? extensionProfile;
+    bool loadingLocalExtension;
 
     sealed record ExtensionInfo(string? Popup, string? Options, string? Icon);
 
@@ -26,7 +28,95 @@ public sealed partial class MainWindow
     {
         extensionProfile = profile;
         extensions = await profile.GetBrowserExtensionsAsync();
+        await SyncLocalExtensions(profile);
+        extensions = await profile.GetBrowserExtensionsAsync();
         ShowExtensions();
+    }
+
+    async Task SyncLocalExtensions(CoreWebView2Profile profile)
+    {
+        var folders = new HashSet<string>(settings.LocalExtensionFolders, StringComparer.OrdinalIgnoreCase);
+        if (Environment.GetEnvironmentVariable("POUBROWSER_RIFTATLAS_EXT") is { Length: > 0 } envExt
+            && File.Exists(Path.Combine(envExt, "manifest.json")))
+            folders.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(envExt)));
+        else
+        {
+            var dir = Path.GetDirectoryName(Environment.ProcessPath) ?? AppContext.BaseDirectory;
+            for (var i = 0; i < 6 && dir != null; i++, dir = Directory.GetParent(dir)?.FullName)
+            {
+                var candidate = Path.Combine(dir, "riftbound_ML", "extensions", "riftatlas-assistant");
+                if (File.Exists(Path.Combine(candidate, "manifest.json")))
+                {
+                    folders.Add(Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidate)));
+                    break;
+                }
+            }
+        }
+        var changed = false;
+        foreach (var folder in folders)
+        {
+            if (!File.Exists(Path.Combine(folder, "manifest.json"))) continue;
+            try
+            {
+                var oldId = settings.ExtensionFolders.FirstOrDefault(p =>
+                    string.Equals(p.Value, folder, StringComparison.OrdinalIgnoreCase)).Key;
+                var wasEnabled = extensions.FirstOrDefault(x => x.Id == oldId)?.IsEnabled ?? true;
+                var added = await profile.AddBrowserExtensionAsync(folder);
+                if (!wasEnabled) await added.EnableAsync(false);
+                if (oldId != null && oldId != added.Id)
+                {
+                    var old = extensions.FirstOrDefault(x => x.Id == oldId);
+                    if (old != null) await old.RemoveAsync();
+                    settings.ExtensionFolders.Remove(oldId);
+                }
+                settings.ExtensionFolders[added.Id] = folder;
+                settings.LocalExtensionFolders.Add(folder);
+                changed = true;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Runtime.InteropServices.COMException) { }
+        }
+        if (changed) settings.Save();
+    }
+
+    async void LoadLocalExtension(string? folder = null)
+    {
+        if (extensionProfile is not { } profile || loadingLocalExtension) return;
+        loadingLocalExtension = true;
+        try
+        {
+            if (folder == null)
+            {
+                var picker = new FolderPicker(AppWindow.Id) { SettingsIdentifier = "PouBrowser-LocalExtension" };
+                folder = (await picker.PickSingleFolderAsync())?.Path;
+                if (folder == null) return;
+            }
+            folder = Path.TrimEndingDirectorySeparator(Path.GetFullPath(folder));
+            if (!File.Exists(Path.Combine(folder, "manifest.json"))) throw new IOException("manifest.json missing");
+            var oldId = settings.ExtensionFolders.FirstOrDefault(pair =>
+                string.Equals(pair.Value, folder, StringComparison.OrdinalIgnoreCase)).Key;
+            var enabled = extensions.FirstOrDefault(item => item.Id == oldId)?.IsEnabled ?? true;
+            // The profile API reinstalls from the same directory without deleting the user's source.
+            var added = await profile.AddBrowserExtensionAsync(folder);
+            if (!enabled) await added.EnableAsync(false);
+            if (oldId != null && oldId != added.Id)
+            {
+                var old = extensions.FirstOrDefault(item => item.Id == oldId);
+                if (old != null) await old.RemoveAsync();
+                settings.ExtensionFolders.Remove(oldId);
+                if (settings.PinnedExtensions.Remove(oldId)) settings.PinnedExtensions.Add(added.Id);
+            }
+            settings.ExtensionFolders[added.Id] = folder;
+            settings.LocalExtensionFolders.Add(folder);
+            settings.Save();
+            await LoadExtensions(profile);
+            if (current is { Private: false } tab && enabled) tab.Core?.Reload();
+            Show(L($"{added.Name} geladen", $"{added.Name} loaded"));
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or InvalidOperationException or System.Runtime.InteropServices.COMException)
+        {
+            Show(L("Lokale Erweiterung konnte nicht geladen werden: ", "Could not load local extension: ") + e.Message, lasting: true);
+        }
+        finally { loadingLocalExtension = false; }
     }
 
     /// <summary>A Web Store page of an extension that is not installed yet: offer it.</summary>
@@ -196,6 +286,24 @@ public sealed partial class MainWindow
     void ExtensionsMenu_Opening(object sender, object e)
     {
         ExtensionsMenu.Items.Clear();
+        var local = new MenuFlyoutItem
+        {
+            Text = L("Lokale entpackte Erweiterung laden (Ordner wählen)", "Load local unpacked extension (choose folder)"),
+            IsEnabled = extensionProfile != null && !loadingLocalExtension,
+        };
+        local.Click += (_, _) => LoadLocalExtension();
+        ExtensionsMenu.Items.Add(local);
+        foreach (var folder in settings.LocalExtensionFolders.Order())
+        {
+            var reload = new MenuFlyoutItem
+            {
+                Text = L($"Neu laden · {Path.GetFileName(folder)}", $"Reload · {Path.GetFileName(folder)}"),
+                IsEnabled = local.IsEnabled,
+            };
+            reload.Click += (_, _) => LoadLocalExtension(folder);
+            ExtensionsMenu.Items.Add(reload);
+        }
+        ExtensionsMenu.Items.Add(new MenuFlyoutSeparator());
         if (Crx.StoreId(current?.Committed) is { } id && extensions.All(x => x.Id != id))
         {
             var add = new MenuFlyoutItem { Text = L("Diese Erweiterung hinzufügen", "Add this extension"), Icon = new FontIcon { Glyph = "" } };
@@ -236,8 +344,9 @@ public sealed partial class MainWindow
                 await extension.RemoveAsync();
                 settings.PinnedExtensions.Remove(extension.Id);
                 settings.ExtensionFolders.Remove(extension.Id);
+                var isLocal = folder != null && settings.LocalExtensionFolders.Remove(folder);
                 settings.Save();
-                try { if (folder != null && folder.StartsWith(extensionFolder, StringComparison.OrdinalIgnoreCase)) Directory.Delete(folder, recursive: true); }
+                try { if (!isLocal && folder != null && string.Equals(Path.GetDirectoryName(folder), extensionFolder, StringComparison.OrdinalIgnoreCase)) Directory.Delete(folder, recursive: true); }
                 catch (IOException) { }   // still open in the browser process; the next install replaces it
                 if (extensionProfile != null) extensions = await extensionProfile.GetBrowserExtensionsAsync();
                 ShowExtensions();

@@ -49,6 +49,7 @@ sealed class Settings
     public HashSet<string> PinnedExtensions { get; set; } = [];
     /// <summary>Extension ID → its unpacked folder.</summary>
     public Dictionary<string, string> ExtensionFolders { get; set; } = [];
+    public HashSet<string> LocalExtensionFolders { get; set; } = [];
     /// <summary>Sites where the ad blocker and the privacy scripts are off.</summary>
     public HashSet<string> UnfilteredSites { get; set; } = [];
     /// <summary>Sites the user chose to load without HTTPS.</summary>
