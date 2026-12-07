@@ -221,11 +221,6 @@ public class BrowserPolicyTest
         Assert.Equal("example.com", BrowserPolicy.Site(Web("https://www.Example.com/")));
         Assert.Equal("localhost", BrowserPolicy.Site(Web("http://localhost:3000/")));
         Assert.Equal("127.0.0.1", BrowserPolicy.Site(Web("http://127.0.0.1/")));
-        Assert.True(BrowserPolicy.IsUnfilteredSite(Web("https://play.riftatlas.com/replays/abc")));
-        Assert.True(BrowserPolicy.IsUnfilteredSite(Web("https://realtime.riftatlas-workers.com/api/replays/abc")));
-        Assert.True(BrowserPolicy.IsUnfilteredSite(Web("https://accounts.google.com/v3/signin/identifier")));
-        Assert.True(BrowserPolicy.AllowsNavigation(Web("https://riftatlas.com/sign-in"), Web("https://accounts.google.com/o/oauth2/v2/auth"), false, false, false));
-        Assert.True(BrowserPolicy.AllowsNavigation(Web("https://accounts.google.com/signin/oauth"), Web("https://riftatlas.com/api/auth/callback/google"), false, false, false));
     }
 
     [Fact]

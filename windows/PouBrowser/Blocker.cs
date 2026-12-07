@@ -98,7 +98,6 @@ sealed class Blocker
     /// </summary>
     public bool Blocks(Uri url, Uri page, string? referer, CoreWebView2WebResourceContext context)
     {
-        if (IsRiftAtlasBridge(url)) return false;
         if (Exemptions(page) is var exempt && (exempt & FilterEngine.EXEMPT_ALL) != 0) return false;
         var from = WebUrl(referer) is { } r ? Host(r) : Host(page);
         return engine.Blocks(url.AbsoluteUri, Host(url).TrimEnd('.'), from, TypeOf(context));
@@ -106,7 +105,6 @@ sealed class Blocker
 
     /// <summary>Whether a list bans the page a tab is being sent to (malware and ad landing pages).</summary>
     public bool BlocksPage(Uri to, Uri? from) =>
-        !IsRiftAtlasBridge(to) &&
         (from == null || (Exemptions(from) & FilterEngine.EXEMPT_ALL) == 0) &&
         engine.BlocksPage(to.AbsoluteUri, Host(to), from == null ? null : Host(from));
 
@@ -134,7 +132,6 @@ sealed class Blocker
 
     public ScriptPlan Plan(Uri page)
     {
-        if (IsRiftAtlasBridge(page)) return new(false, null);
         var host = Host(page);
         var exempt = Exemptions(page);
         var key = host + "|" + exempt + "|" + Version;
@@ -206,7 +203,6 @@ sealed class Blocker
     /// <summary>Downloads the lists that are due (or all of them) and switches to the new rules.</summary>
     public async Task Refresh(bool force = false)
     {
-        if (Environment.GetEnvironmentVariable("POUBROWSER_OFFLINE_FILTERS") == "1") return;
         if (Interlocked.Exchange(ref busy, 1) == 1) return;
         try
         {

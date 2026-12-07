@@ -129,7 +129,7 @@ public sealed partial class MainWindow : Window
         "const pouTell = (kind, text) => { try { chrome.webview.postMessage('privacy\\n' + kind + '\\n' + text); } catch (e) {} };\n" +
         Resource(file) + "\n})();";
 
-    bool Filtered(Uri? url) => url == null || (!IsUnfilteredSite(url) && !settings.UnfilteredSites.Contains(Site(url)));
+    bool Filtered(Uri? url) => url == null || !settings.UnfilteredSites.Contains(Site(url));
 
     // Tabs
 
@@ -225,7 +225,7 @@ public sealed partial class MainWindow : Window
         await core.AddScriptToExecuteOnDocumentCreatedAsync(channels);
         await core.AddScriptToExecuteOnDocumentCreatedAsync(browserScript);
 
-        core.WebMessageReceived += (_, e) => { if (!RiftAtlasPreview(tab, core, e)) Message(tab, e); };
+        core.WebMessageReceived += (_, e) => Message(tab, e);
         core.FrameCreated += (_, e) => e.Frame.WebMessageReceived += (_, m) => Message(tab, m);
         core.NavigationStarting += (_, e) => Navigating(tab, e);
         core.NewWindowRequested += (_, e) => Popup(tab, e);
@@ -405,8 +405,7 @@ public sealed partial class MainWindow : Window
     {
         e.Handled = true;
         if (WebUrl(e.Uri) is not { } to) return;
-        if (!e.IsUserInitiated && !IsOAuthHost(Host(to)) &&
-            !(tab.Address != null && Site(tab.Address) == "riftatlas.com" && Site(to) == "riftatlas.com"))
+        if (!e.IsUserInitiated)
         {
             if (tab == current) Show(L("Popup blockiert", "Popup blocked"), to);
             return;
@@ -426,7 +425,7 @@ public sealed partial class MainWindow : Window
 
     void Request(Tab tab, CoreWebView2Environment env, CoreWebView2WebResourceRequestedEventArgs e)
     {
-        if (WebUrl(e.Request.Uri) is not { } url || IsRiftAtlasBridge(url)) return;
+        if (WebUrl(e.Request.Uri) is not { } url) return;
         if (e.ResourceContext == CoreWebView2WebResourceContext.Document && WithoutFragment(e.Request.Uri) == WithoutFragment(tab.Pending)) return;
         var page = tab.Requested ?? tab.Committed;
         if (page == null || !Filtered(page)) return;

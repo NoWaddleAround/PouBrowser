@@ -135,24 +135,10 @@ static class BrowserPolicy
     public static Uri? HttpsFirst(Uri url)
     {
         var host = Host(url);
-        if (IsRiftAtlasBridge(url) || url.Scheme != "http" || url.Port != 80 || IsLocal(host) || !host.Contains('.') ||
+        if (url.Scheme != "http" || url.Port != 80 || IsLocal(host) || !host.Contains('.') ||
             host.All(c => char.IsDigit(c) || c == '.') || host.Contains(':')) return null;
         return new UriBuilder(url) { Scheme = "https", Port = -1 }.Uri;
     }
-
-    public static bool IsRiftAtlasBridge(Uri url) => url.Scheme == "http" && url.Host == "127.0.0.1" && url.Port == 8765;
-
-    public static bool IsOAuthHost(string host) =>
-        host is "accounts.google.com" or "discord.com" or "id.twitch.tv" or "metafy.gg" or "clerk.riftatlas.com" or "auth.riftatlas.com";
-
-    public static bool IsOAuthCallback(Uri url)
-    {
-        var path = url.AbsolutePath.ToLowerInvariant();
-        return new[] { "/api/auth/", "oauth", "callback", "login", "signin", "sign-in", "authorize", "sso" }.Any(path.Contains);
-    }
-
-    public static bool IsUnfilteredSite(Uri url) =>
-        Site(url) is "riftatlas.com" or "riftatlas-workers.com" || IsOAuthHost(Host(url));
 
     public static string Site(Uri url) => PublicSuffix.Registrable(Host(url)) ?? Host(url).TrimEnd('.');
 
@@ -169,6 +155,5 @@ static class BrowserPolicy
     }
 
     public static bool AllowsNavigation(Uri? from, Uri to, bool userGesture, bool serverRedirect, bool trustedChain) =>
-        from == null || Site(from) == Site(to) || userGesture || (serverRedirect && trustedChain) ||
-        IsOAuthHost(Host(to)) || (from != null && IsOAuthHost(Host(from)) && IsOAuthCallback(to));
+        from == null || Site(from) == Site(to) || userGesture || (serverRedirect && trustedChain);
 }
