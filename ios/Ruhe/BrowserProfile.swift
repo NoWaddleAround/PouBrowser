@@ -22,7 +22,8 @@ final class BrowserProfile {
     let closedTabs: ClosedTabs
     let passwords: Passwords
     let sync: Sync
-    let websiteDataStore: WKWebsiteDataStore
+    let websiteData: ProfileWebsiteData
+    var websiteDataStore: WKWebsiteDataStore { websiteData.store }
     private(set) var blockedSites: Set<String>
     var httpsOnly: Bool {
         didSet { defaults.set(httpsOnly, forKey: "httpsOnly") }
@@ -34,6 +35,9 @@ final class BrowserProfile {
         didSet { defaults.set(sitePermissions.stored, forKey: "sitePermissionRules") }
     }
     #if os(macOS)
+    var trackingProtection: TrackingProtection {
+        didSet { defaults.set(trackingProtection.rawValue, forKey: "trackingProtection") }
+    }
     var showsTabPreviews: Bool {
         didSet {
             defaults.set(showsTabPreviews, forKey: "showsTabPreviews")
@@ -60,11 +64,11 @@ final class BrowserProfile {
         if let id {
             defaults = UserDefaults(suiteName: bundleID + ".profile." + id.uuidString)!
             folder = base.appending(path: "Profiles").appending(path: id.uuidString)
-            websiteDataStore = WKWebsiteDataStore(forIdentifier: id)
+            websiteData = ProfileWebsiteData(store: WKWebsiteDataStore(forIdentifier: id))
         } else {
             defaults = .standard
             folder = base
-            websiteDataStore = .default()
+            websiteData = ProfileWebsiteData(store: .default())
         }
         library = Library(folder: folder, defaults: defaults)
         closedTabs = ClosedTabs(defaults: defaults)
@@ -76,6 +80,7 @@ final class BrowserProfile {
         sitePermissions = SitePermissionRules(saved: defaults.dictionary(forKey: "sitePermissionRules") as? [String: [String: String]],
                                               legacyBlocks: defaults.dictionary(forKey: "deniedSitePermissions") as? [String: [String]] ?? [:])
         #if os(macOS)
+        trackingProtection = TrackingProtection(storedValue: defaults.string(forKey: "trackingProtection"))
         showsTabPreviews = defaults.object(forKey: "showsTabPreviews") as? Bool ?? true
         #endif
         library.changed = { [weak sync = self.sync] in sync?.changed(.bookmarks) }
@@ -105,6 +110,10 @@ final class BrowserProfile {
     }
 
     func focus(_ window: Session) {
+        #if os(macOS)
+        guard window.nativeWindow?.isKeyWindow == true,
+              focusedWindow !== window || Self.main.activeWindow !== window else { return }
+        #endif
         focusedWindow = window
         Self.main.activeWindow = window
         sync.session = window

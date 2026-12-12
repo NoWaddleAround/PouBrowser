@@ -947,6 +947,17 @@ final class Session: NSObject {
         _ = openInNewTab(url, isPrivate: false)
     }
 
+    #if os(macOS)
+    func openSharedTabs(_ urls: [URL]) {
+        guard canShareTabs else { return }
+        let opened = urls.filter(allowsRetainingAddress).map { Browser(session: self, url: $0) }
+        guard let first = opened.first else { return }
+        tabs.append(contentsOf: opened)
+        for tab in opened { extensions.controller.didOpenTab(tab) }
+        select(first)
+    }
+    #endif
+
     private func canReopen(_ entry: ClosedTab) -> Bool {
         guard let site = Browser.site(entry.url) else { return entry.url == nil }
         return !blockedSites.contains(site) && !forgetSites.contains(site)
@@ -1190,8 +1201,7 @@ final class Session: NSObject {
         for window in (profile.openWindows.isEmpty ? [self] : profile.openWindows) {
             window.resetWindow()
         }
-        await profile.websiteDataStore.removeData(
-            ofTypes: WKWebsiteDataStore.allWebsiteDataTypes(), modifiedSince: .distantPast)
+        await profile.websiteData.clear()
         if profile.id == nil { URLCache.shared.removeAllCachedResponses() }
         if historyCleared {
             current?.show(L("Alles gelöscht: Cookies, Cache, Verlauf und alle Tabs", "Everything cleared: cookies, cache, history and all tabs"), symbol: "checkmark.circle.fill")

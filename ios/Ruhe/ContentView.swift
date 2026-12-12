@@ -44,6 +44,9 @@ struct ContentView: View {
     @State private var showsSiteLists = false
     @State private var showsPasswords = false
     @State private var showsSync = false
+    #if os(macOS)
+    @State private var showsTabShares = false
+    #endif
     @State private var focusesNewTab = false
     /// Compact mode: the bars are out while the pointer is on them (or the address field is in use).
     @State private var revealsBars = false
@@ -295,6 +298,9 @@ struct ContentView: View {
                     .presentationBackgroundInteraction(.enabled(upThrough: .medium))
             }
             .sheet(isPresented: $showsSync) { SyncView(session: session) }
+            #if os(macOS)
+            .sheet(isPresented: $showsTabShares) { MacTabShares(session: session) }
+            #endif
             .sheet(isPresented: $showsPasswords) { PasswordsView(session: session) }
             .confirmationDialog(
                 L("Passwort für \(session.passwordOffer?.user ?? "") auf \(session.passwordOffer?.site.address ?? "") speichern?",
@@ -415,6 +421,13 @@ struct ContentView: View {
             }
             Section {
                 #if os(macOS)
+                if let item = browser.chromeWebStoreItem {
+                    Button(L("Aus dem Chrome Web Store hinzufügen …", "Add from Chrome Web Store …"),
+                           systemImage: "plus.circle") {
+                        Task { await session.extensions.install(item, from: browser) }
+                    }
+                    .disabled(session.extensions.installing || session.extensions.updatingExtension != nil)
+                }
                 Button(L("Erweiterungen verwalten …", "Manage Extensions …"), systemImage: "slider.horizontal.3") {
                     session.settingsPane = .extensions
                     openSettings()
@@ -811,11 +824,24 @@ struct ContentView: View {
                 Toggle(isOn: Bindable(browser).filteringAllowed) {
                     Label(L("Werbeblocker auf dieser Seite", "Ad blocker on this site"), systemImage: "shield.lefthalf.filled")
                 }
+                #if os(macOS)
+                .disabled(!browser.canChangeSiteFiltering)
+                #endif
                 if !browser.isPrivate, let site = Browser.site(pageURL) {
                     Toggle(L("Drittanbieter-Cookies blockieren", "Block third-party cookies"), isOn: Binding(
-                        get: { !session.thirdPartyCookieExceptions.contains(site) },
+                        get: {
+                            #if os(macOS)
+                            return session.profile.trackingProtection.rules(
+                                permitsThirdPartyCookies: session.thirdPartyCookieExceptions.contains(site)).cookies
+                            #else
+                            return !session.thirdPartyCookieExceptions.contains(site)
+                            #endif
+                        },
                         set: { session.setThirdPartyCookiesAllowed(!$0, for: site) }
                     ))
+                    #if os(macOS)
+                    .disabled(!session.profile.trackingProtection.rules().cookies)
+                    #endif
                 }
                 if !browser.isPrivate, !browser.isTemporaryPopup, let origin = browser.committedPermissionOrigin {
                     let tab = browser
@@ -1076,6 +1102,11 @@ struct ContentView: View {
                         #endif
                         Button(L("Passwörter", "Passwords"), systemImage: "key") { showsPasswords = true }
                         Button(L("Synchronisierung", "Sync"), systemImage: "arrow.triangle.2.circlepath") { showsSync = true }
+                        #if os(macOS)
+                        if session.canShareTabs {
+                            Button(L("Tab-Freigaben …", "Tab Shares …"), systemImage: "rectangle.on.rectangle") { showsTabShares = true }
+                        }
+                        #endif
                         Button(L("Lizenzen", "Licenses"), systemImage: "doc.text") { showsLicenses = true }
                         ShareLink(L("Protokoll teilen", "Share log"), item: session.logFile)
                     }
@@ -1455,6 +1486,18 @@ struct ContentView: View {
                 Button(L("Adresse kopieren", "Copy Address"), systemImage: "link") {
                     copyToClipboard(address.absoluteString)
                 }
+                #if os(macOS)
+                if !tab.isTemporaryPopup, !session.isProfileHidden {
+                    Button(L("Bereinigten Seitenlink kopieren", "Copy Clean Page Link"), systemImage: "link.badge.plus") {
+                        guard session.tabs.contains(tab), !tab.isTemporaryPopup, !session.isProfileHidden,
+                              tab.address == address, let clean = BrowserLink.cleanPageLink(address) else { return }
+                        let copied = copyLocalLinkToClipboard(clean)
+                        session.current?.show(copied ? L("Seitenlink kopiert", "Page link copied")
+                                                     : L("Seitenlink konnte nicht kopiert werden", "Could not copy the page link"),
+                                              symbol: copied ? "link" : "exclamationmark.triangle")
+                    }
+                }
+                #endif
             }
             #if os(macOS)
             let otherWindows = session.profile.openWindows.filter { $0 !== session }
@@ -1623,6 +1666,7 @@ struct ContentView: View {
                             Text(browser.address?.host ?? "").font(.headline).lineLimit(1)
                             Toggle(L("Werbe- und Trackerschutz", "Ads and Tracker Protection"), isOn: Bindable(browser).filteringAllowed)
                                 .toggleStyle(.switch)
+                                .disabled(!browser.canChangeSiteFiltering)
                             Text(protectionSummary).foregroundStyle(.secondary)
                             Divider()
                             Menu(L("Website-Optionen", "Site Options")) { siteSettings }

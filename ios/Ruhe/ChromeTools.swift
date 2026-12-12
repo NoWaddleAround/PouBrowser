@@ -11,6 +11,13 @@ struct DownloadsView: View {
     @State private var unavailable = false
     @State private var retryUnavailable = false
     @State private var pauseUnavailable = false
+    #if os(macOS)
+    @State private var historyToClear: DownloadList?
+    @State private var confirmsClearingHistory = false
+    @State private var folderToChange: DownloadList?
+    @State private var choosesDownloadFolder = false
+    @State private var folderUnavailable = false
+    #endif
     #if os(iOS)
     @State private var share: SharedFile?
     #endif
@@ -70,22 +77,32 @@ struct DownloadsView: View {
             .overlay {
                 if shown.isEmpty { ContentUnavailableView(L("Keine Downloads", "No downloads"), systemImage: "arrow.down.circle") }
             }
+            #if os(macOS)
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Divider()
+                    macDownloadActions(downloads, canClearHistory: shown.contains { $0.state == .done })
+                }
+                .background(.bar)
+            }
+            #endif
             .navigationTitle(L("Downloads", "Downloads"))
             .inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button(L("Fertig", "Done")) { dismiss() } }
+                #if os(iOS)
                 ToolbarItem(placement: .browserLeading) {
                     Button(L("Ordner öffnen", "Open folder"), systemImage: "folder") {
-                        #if os(macOS)
-                        NSWorkspace.shared.open(downloads.folder)
-                        #else
                         // The Files app shows the app's Downloads directory (UIFileSharingEnabled).
                         if let url = URL(string: "shareddocuments://" + downloads.folder.path()) { UIApplication.shared.open(url) }
-                        #endif
                     }
                 }
+                #endif
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 520, minHeight: 320)
+        #endif
         .alert(L("Datei konnte nicht geöffnet werden", "Could not open the file"), isPresented: $unavailable) {
             Button("OK", role: .cancel) {}
         }
@@ -95,10 +112,65 @@ struct DownloadsView: View {
         .alert(L("Dateiteil zum Pausieren gerade nicht verfügbar", "Partial file unavailable for pausing"), isPresented: $pauseUnavailable) {
             Button("OK", role: .cancel) {}
         }
+        #if os(macOS)
+        .fileImporter(isPresented: $choosesDownloadFolder, allowedContentTypes: [.folder]) { result in
+            defer { folderToChange = nil }
+            guard let folderToChange, session.current?.isPrivate == false, !session.isProfileHidden,
+                  session.downloads === folderToChange else { return }
+            do { try folderToChange.chooseFolder(result.get()) }
+            catch CocoaError.userCancelled {}
+            catch { folderUnavailable = true }
+        }
+        .alert(L("Downloadordner nicht verfügbar", "Download folder unavailable"), isPresented: $folderUnavailable) {
+            Button("OK", role: .cancel) {}
+        }
+        .alert(L("Downloadverlauf leeren?", "Clear download history?"), isPresented: $confirmsClearingHistory) {
+            Button(L("Verlauf leeren", "Clear History"), role: .destructive) {
+                defer { historyToClear = nil }
+                guard let historyToClear, session.current?.isPrivate == false, !session.isProfileHidden,
+                      session.downloads === historyToClear else { return }
+                historyToClear.remove(Set(historyToClear.items.filter { $0.state == .done }.map(\.id)))
+            }
+            Button(L("Abbrechen", "Cancel"), role: .cancel) { historyToClear = nil }
+        } message: {
+            Text(L("Gespeicherte Dateien und laufende Downloads bleiben erhalten.",
+                   "Saved files and active downloads are kept."))
+        }
+        #endif
         #if os(iOS)
         .sheet(item: $share) { ShareSheet(file: $0.url).presentationDetents([.medium, .large]) }
         #endif
     }
+
+    #if os(macOS)
+    private func macDownloadActions(_ downloads: DownloadList, canClearHistory: Bool) -> some View {
+        HStack {
+            Menu(L("Downloadordner", "Download Folder"), systemImage: "folder") {
+                Button(L("Ordner öffnen", "Open Folder")) {
+                    folderUnavailable = (try? downloads.withCurrentFolder { NSWorkspace.shared.open($0) }) != true
+                }
+                if session.current?.isPrivate == false, !session.isProfileHidden {
+                    Button(L("Ordner auswählen …", "Choose Folder …")) {
+                        folderToChange = downloads
+                        choosesDownloadFolder = true
+                    }
+                    Button(L("Standardordner verwenden", "Use Default Folder")) { downloads.resetFolder() }
+                        .disabled(downloads.preferredFolderBookmark == nil)
+                }
+            }
+            .fixedSize()
+            Spacer()
+            if session.current?.isPrivate == false, !session.isProfileHidden {
+                Button(L("Downloadverlauf leeren …", "Clear Download History …"), systemImage: "trash") {
+                    historyToClear = downloads
+                    confirmsClearingHistory = true
+                }
+                .disabled(!canClearHistory)
+            }
+        }
+        .padding(12)
+    }
+    #endif
 
     private func row(_ item: DownloadItem) -> some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -124,16 +196,16 @@ struct DownloadsView: View {
     }
 
     private func open(_ item: DownloadItem, in list: DownloadList) {
-        guard let file = list.file(for: item) else { unavailable = true; return }
-        #if os(macOS)
-        if DownloadTransfer.isQuarantined(file) {
-            unavailable = !NSWorkspace.shared.open(file)
-        } else {
+        let opened = list.withFile(for: item) { file in
+            #if os(macOS)
+            if DownloadTransfer.isQuarantined(file) { return NSWorkspace.shared.open(file) }
             NSWorkspace.shared.activateFileViewerSelecting([file])
+            #else
+            share = SharedFile(url: file, isPrivate: session.current.isPrivate)
+            #endif
+            return true
         }
-        #else
-        share = SharedFile(url: file, isPrivate: session.current.isPrivate)
-        #endif
+        unavailable = opened != true
     }
 }
 

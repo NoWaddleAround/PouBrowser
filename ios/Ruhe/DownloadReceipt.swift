@@ -8,6 +8,7 @@ struct DownloadReceipt: Codable, Identifiable {
     let id: UUID
     let name: String
     let date: Date
+    var folderBookmark: Data?
 
     static func read(_ data: Data?) -> [Self] {
         guard let data, let rows = try? JSONDecoder().decode([Self].self, from: data) else { return [] }

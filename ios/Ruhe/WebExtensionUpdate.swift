@@ -67,7 +67,8 @@ struct WebExtensionUpdateSlot {
         let siblings = try files.contentsOfDirectory(at: package.deletingLastPathComponent(), includingPropertiesForKeys: nil)
         for item in siblings where item.lastPathComponent != active?.lastPathComponent && item.lastPathComponent.hasPrefix(prefix) {
             let suffix = String(item.lastPathComponent.dropFirst(prefix.count))
-            let revision = suffix.hasSuffix(".source.zip") ? String(suffix.dropLast(".source.zip".count)) : suffix
+            let snapshotExtension = [".source.zip", ".source.crx"].first { suffix.hasSuffix($0) }
+            let revision = String(suffix.dropLast(snapshotExtension?.count ?? 0))
             guard UUID(uuidString: revision) != nil else { continue }
             try files.removeItem(at: item)
         }
@@ -96,15 +97,17 @@ struct WebExtensionUpdateReview {
     let addedGrants: [String]
     let removedGrants: [String]
 
-    init(original: WKWebExtension, candidate: WKWebExtension, denied: Set<String>) throws {
-        let oldIdentity = Self.manifestIdentity(original)
-        let newIdentity = Self.manifestIdentity(candidate)
-        if oldIdentity.isEmpty {
-            guard let name = original.displayName, !name.isEmpty, name == candidate.displayName else {
-                throw Failure.identityChanged
+    init(original: WKWebExtension, candidate: WKWebExtension, denied: Set<String>, identityVerified: Bool = false) throws {
+        if !identityVerified {
+            let oldIdentity = Self.manifestIdentity(original)
+            let newIdentity = Self.manifestIdentity(candidate)
+            if oldIdentity.isEmpty {
+                guard let name = original.displayName, !name.isEmpty, name == candidate.displayName else {
+                    throw Failure.identityChanged
+                }
+            } else {
+                guard oldIdentity.allSatisfy({ newIdentity[$0.key] == $0.value }) else { throw Failure.identityChanged }
             }
-        } else {
-            guard oldIdentity.allSatisfy({ newIdentity[$0.key] == $0.value }) else { throw Failure.identityChanged }
         }
         guard let old = original.version, !old.isEmpty, let new = candidate.version, !new.isEmpty else {
             throw Failure.missingVersion

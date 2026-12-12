@@ -53,6 +53,15 @@ struct TestBrowserLinks {
         assert(BrowserLink.address("example.org/help?next=https://example.com")?.host == "example.org")
         let external = URL(string: "http://example.org:8080/callback?token=a%2Bb#resume")!
         assert(BrowserLink.webURL(external) == external)
+        let tracked = URL(string: "https://example.org/a?utm_source=fixture&x=a%2Bb&%66bclid=fixture&x=%2f#section")!
+        assert(BrowserLink.cleanPageLink(tracked) == "https://example.org/a?x=a%2Bb&x=%2f#section")
+        let allTracking = URL(string: "https://example.org/a?gclid=fixture#section")!
+        assert(BrowserLink.cleanPageLink(allTracking) == "https://example.org/a#section")
+        for protected in ["https://example.org/%6cogin?utm_source=fixture", "https://example.org/a?utm_source=fixture&%73ignature=dummy"] {
+            assert(BrowserLink.cleanPageLink(URL(string: protected)) == protected)
+        }
+        assert(BrowserLink.cleanPageLink(URL(string: "https://user:pass@example.org/")) == nil)
+        assert(BrowserLink.cleanPageLink(URL(string: "file:///tmp/test")) == nil)
         assert(BrowserLink.webURL(URL(string: "https://example.org:")) != nil)
         for invalid in ["https://", "https://@example.org", "https://example.org:0", "https://example.org:65536",
                         "https://example.org:922337203685477580812345", "file:///tmp/test", "ftp://example.org"] {

@@ -35,10 +35,17 @@ enum SharedTabFile {
     }
 
     static func encode(_ urls: [URL]) throws -> Data {
-        let urls = unique(urls.compactMap { address($0.absoluteString) })
+        try encode(document(for: urls))
+    }
+
+    private static func document(for urls: [URL]) -> Document {
+        Document(tabs: unique(urls.compactMap { address($0.absoluteString) }).map(\.absoluteString))
+    }
+
+    private static func encode(_ document: Document) throws -> Data {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return try encoder.encode(Document(tabs: urls.map(\.absoluteString)))
+        return try encoder.encode(document)
     }
 
     static func decode(_ data: Data) throws -> [URL] {
@@ -50,6 +57,21 @@ enum SharedTabFile {
         }
         return unique(urls)
     }
+
+    #if os(macOS)
+    static func snapshot(_ urls: [URL]) throws -> Data? {
+        let document = document(for: urls)
+        guard !document.tabs.isEmpty else { return nil }
+        return try encode(document)
+    }
+
+    static func read(_ file: URL) throws -> [URL] {
+        guard file.isFileURL, let data = try SyncFile.coordinatedRead(at: file, maximumBytes: maximumBytes) else {
+            throw CocoaError(.fileReadNoSuchFile)
+        }
+        return try decode(data)
+    }
+    #endif
 
     private static func unique(_ urls: [URL]) -> [URL] {
         var seen = Set<URL>()

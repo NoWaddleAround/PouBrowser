@@ -75,6 +75,13 @@ struct TestBookmarkFolders {
         assert(chromiumEntries.count == 1 && chromiumEntries[0].folderPath == ["Bookmarks bar", "Work"])
         assert(chromiumEntries[0].date.timeIntervalSince1970 == 5)
         assert(chromium.folders.contains(["Bookmarks bar", "Work", "Empty"]))
+        let profileBookmarks = BookmarkFile.chromiumProfileFolder(folder)!
+        assert(profileBookmarks.entries == chromium.entries && profileBookmarks.folders == chromium.folders)
+        assert(BookmarkFile.chromiumProfileFolder(chromiumFile) == nil)
+        let linkedProfile = folder.appending(path: "Linked Profile")
+        try FileManager.default.createDirectory(at: linkedProfile, withIntermediateDirectories: false)
+        try FileManager.default.createSymbolicLink(at: linkedProfile.appending(path: "Bookmarks"), withDestinationURL: chromiumFile)
+        assert(BookmarkFile.chromiumProfileFolder(linkedProfile) == nil)
         let legacy = #"[{"url":"https://legacy.example/","title":"Legacy","date":0,"visits":1}]"#
         try Data(legacy.utf8).write(to: folder.appending(path: "bookmarks.json"))
         let library = Library(folder: folder, defaults: .standard)
@@ -103,6 +110,13 @@ struct TestBookmarkFolders {
         assert(withEmptyFolder.bookmarks.count == 2)
         assert(withEmptyFolder.bookmarkFolders(in: ["Read Later"]) == ["Reading"])
         let saved = Library(folder: folder, defaults: .standard)
+        let existingBookmarks = saved.bookmarks
+        assert(saved.importBookmarks(profileBookmarks.entries, folders: profileBookmarks.folders) == 1)
+        assert(saved.importBookmarks(profileBookmarks.entries, folders: profileBookmarks.folders) == 0)
+        let reopenedImport = Library(folder: folder, defaults: .standard)
+        assert(reopenedImport.bookmarks.count == existingBookmarks.count + 1)
+        assert(existingBookmarks.allSatisfy(reopenedImport.bookmarks.contains))
+        assert(reopenedImport.bookmarkFolders(in: ["Bookmarks bar", "Work"]) == ["Empty"])
         assert(saved.replaceBookmarks([]))
         assert(saved.bookmarkFolders(in: ["Read Later"]) == ["Reading"])
         assert(saved.replaceBookmarks([], folders: []))

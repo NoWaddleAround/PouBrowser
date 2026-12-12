@@ -231,7 +231,16 @@ struct LibraryView: View {
     @State private var historyRange = HistoryRange.hour
     @State private var filter = ""
     @State private var imports = false
-    @State private var isHistoryFile = false
+    private enum ImportSource {
+        case bookmarks, bookmarkFolder, historyFile, historyFolder
+
+        var allowedTypes: [UTType] {
+            self == .bookmarkFolder || self == .historyFolder ? [.folder] : [.html, .data]
+        }
+
+        var isHistory: Bool { self == .historyFile || self == .historyFolder }
+    }
+    @State private var importSource = ImportSource.bookmarks
     @State private var explainsHistoryImport = false
     @State private var historyImport: Task<Void, Never>?
     @State private var exports = false
@@ -248,7 +257,7 @@ struct LibraryView: View {
     }
 
     private var library: Library { session.library }
-    private var canChangeHistory: Bool {
+    private var canChangeProfileLibrary: Bool {
         !session.isProfileHidden && session.current?.isPrivate == false && session.current?.isTemporaryPopup == false
     }
     private var needle: String { filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -342,98 +351,60 @@ struct LibraryView: View {
             }
             .searchable(text: $filter, prompt: L("Suchen", "Search"))
             .inlineNavigationTitle()
+            #if os(macOS)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                libraryModePicker
+                    .frame(maxWidth: .infinity)
+                    .padding(8)
+                    .background(.bar)
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Divider()
+                    HStack {
+                        if showsHistory { historyActions } else { bookmarkActions }
+                        Spacer()
+                    }
+                    .padding(12)
+                }
+                .background(.bar)
+            }
+            #endif
             .toolbar {
-                ToolbarItem(placement: .principal) {
-                    Picker(L("Ansicht", "View"), selection: $showsHistory) {
-                        Text(L("Lesezeichen", "Bookmarks")).tag(false)
-                        Text(L("Verlauf", "History")).tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .fixedSize()
-                }
+                #if os(iOS)
+                ToolbarItem(placement: .principal) { libraryModePicker }
+                #endif
                 ToolbarItem(placement: .confirmationAction) { Button(L("Fertig", "Done")) { dismiss() } }
-                if showsHistory {
-                    ToolbarItem(placement: .browserLeading) {
-                        if historyImport != nil {
-                            ProgressView().accessibilityLabel(L("Verlauf wird eingelesen", "Reading browsing history"))
-                        } else {
-                            Menu {
-                                Button(L("Verlauf aus Brave oder Chrome importieren …", "Import History from Brave or Chrome …"),
-                                       systemImage: "square.and.arrow.down") { explainsHistoryImport = true }
-                                    .disabled(!canChangeHistory)
-                                Button(L("Verlauf löschen …", "Clear History …"), systemImage: "trash", role: .destructive) {
-                                    historyRange = .hour
-                                    confirmsClearHistory = true
-                                }
-                                .disabled(!canChangeHistory || (library.history.isEmpty && session.profile.closedTabs.entries.isEmpty))
-                            } label: {
-                                Label(L("Verlauf verwalten", "Manage History"), systemImage: "ellipsis.circle")
-                            }
-                        }
-                    }
+                #if os(iOS)
+                ToolbarItem(placement: .browserLeading) {
+                    if showsHistory { historyActions } else { bookmarkActions }
                 }
-                if !showsHistory {
-                    // Chrome's "Lesezeichen importieren" and "exportieren": the HTML file every browser reads and writes.
-                    ToolbarItem(placement: .browserLeading) {
-                        Menu {
-                            Button(L("Neuer Ordner …", "New Folder …"), systemImage: "folder.badge.plus") {
-                                editingFolder = .init(path: nil, parent: folder, snapshot: library.bookmarkCollection)
-                            }
-                            Divider()
-                            Button(L("Lesezeichen aus Datei importieren …", "Import Bookmarks from File …"), systemImage: "square.and.arrow.down") {
-                                isHistoryFile = false
-                                imports = true
-                            }
-                            Button(L("Als HTML-Datei exportieren …", "Export as HTML file …"), systemImage: "square.and.arrow.up") {
-                                exportDocument = BookmarksDocument(text: BookmarkFile.html(library.bookmarks, folders: library.bookmarkCollection.folders))
-                                exports = true
-                            }
-                            .disabled(library.bookmarks.isEmpty && library.bookmarkCollection.folders.isEmpty)
-                        } label: {
-                            Label(L("Lesezeichen verwalten", "Manage Bookmarks"), systemImage: "ellipsis.circle")
-                        }
-                    }
-                }
+                #endif
             }
             .onAppear {
                 showsHistory = page == .history
                 imports = page == .importFile
             }
             .onDisappear { historyImport?.cancel() }
-            .onChange(of: canChangeHistory) { if !canChangeHistory { historyImport?.cancel() } }
+            .onChange(of: canChangeProfileLibrary) { if !canChangeProfileLibrary { historyImport?.cancel() } }
             .onChange(of: library.bookmarkCollection.folders) {
                 while !library.hasBookmarkFolder(folder) { folder.removeLast() }
             }
-            .fileImporter(isPresented: $imports, allowedContentTypes: [.html, .data]) { result in
+            .fileImporter(isPresented: $imports, allowedContentTypes: importSource.allowedTypes) { result in
+                let source = importSource
                 guard case .success(let file) = result else {
-                    if isHistoryFile, case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
-                        report = L("Die History-Datei ließ sich nicht öffnen.", "Could not open the History file.")
+                    if case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
+                        report = source.isHistory
+                            ? L("Die History-Datei ließ sich nicht öffnen.", "Could not open the History file.")
+                            : L("Die Lesezeichenquelle ließ sich nicht öffnen.", "Could not open the bookmark source.")
                     }
                     return
                 }
-                if isHistoryFile {
-                    importHistory(file)
-                    return
-                }
-                let access = file.startAccessingSecurityScopedResource()
-                defer { if access { file.stopAccessingSecurityScopedResource() } }
-                let found: BookmarkCollection?
-                if file.lastPathComponent == "Bookmarks" || file.pathExtension.lowercased() == "json" {
-                    found = BookmarkFile.chromiumFile(file)
+                if source.isHistory {
+                    importHistory(file, source: source)
                 } else {
-                    found = BookmarkFile.read(file).flatMap { String(data: $0, encoding: .utf8) }.map(BookmarkFile.parse)
+                    importBookmarks(file, source: source)
                 }
-                guard let found else {
-                    report = L("Die Lesezeichendatei ließ sich nicht lesen.", "The bookmark file could not be read.")
-                    return
-                }
-                let before = library.bookmarkCollection.folders.count
-                guard let added = library.importBookmarks(found.entries, folders: found.folders) else {
-                    report = L("Die Lesezeichen konnten nicht gespeichert werden.", "The bookmarks could not be saved.")
-                    return
-                }
-                let folders = library.bookmarkCollection.folders.count - before
-                report = L("\(added) Lesezeichen und \(folders) Ordner importiert.", "Imported \(added) bookmarks and \(folders) folders.")
             }
             .fileExporter(isPresented: $exports, document: exportDocument,
                           contentType: .html, defaultFilename: "PouBrowser-Lesezeichen.html") { _ in exportDocument = nil }
@@ -444,14 +415,26 @@ struct LibraryView: View {
                 BookmarkFolderEditView(library: library, selection: selection)
             }
             .confirmationDialog(L("Verlauf importieren", "Import History"), isPresented: $explainsHistoryImport, titleVisibility: .visible) {
+                #if os(macOS)
+                Button(L("Browser-Profilordner wählen …", "Choose Browser Profile Folder …")) {
+                    guard canChangeProfileLibrary else { return }
+                    importSource = .historyFolder
+                    imports = true
+                }
+                #endif
                 Button(L("History-Datei wählen …", "Choose History File …")) {
-                    guard canChangeHistory else { return }
-                    isHistoryFile = true
+                    guard canChangeProfileLibrary else { return }
+                    importSource = .historyFile
                     imports = true
                 }
             } message: {
+                #if os(macOS)
+                Text(L("Beende Brave oder Chrome. Wähle den gewünschten Profilordner (etwa „Default“ oder „Profile 1“) oder seine Datei „History“. PouBrowser liest bis 64 MiB ein und behält bis zu 1.000 Seiten.",
+                       "Quit Brave or Chrome. Choose the profile folder (such as Default or Profile 1) or its History file. PouBrowser reads up to 64 MiB and keeps up to 1,000 pages."))
+                #else
                 Text(L("Beende Brave oder Chrome und wähle die Datei „History“ des gewünschten Profils. PouBrowser liest Dateien bis 64 MiB ein und behält höchstens die 1.000 neuesten Seiten im Verlauf.",
                        "Quit Brave or Chrome and choose the History file for the profile you want. PouBrowser accepts files up to 64 MiB and keeps up to the 1,000 most recent pages in history."))
+                #endif
             }
             .sheet(isPresented: $confirmsClearHistory) { historyRemoval }
             .confirmationDialog(L("Ordner und Inhalt löschen?", "Delete Folder and Contents?"),
@@ -472,6 +455,9 @@ struct LibraryView: View {
                 Button("OK") {}
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 450, minHeight: 420)
+        #endif
     }
 
     private var historyRemoval: some View {
@@ -489,12 +475,12 @@ struct LibraryView: View {
                 Button(L("Abbrechen", "Cancel"), role: .cancel) { confirmsClearHistory = false }
                 Button(L("Löschen", "Clear"), role: .destructive) {
                     confirmsClearHistory = false
-                    guard canChangeHistory else { return }
+                    guard canChangeProfileLibrary else { return }
                     if !session.profile.clearHistory(historyRange) {
                         report = L("Der Verlauf konnte nicht vollständig gelöscht werden.", "History could not be fully cleared.")
                     }
                 }
-                .disabled(!canChangeHistory)
+                .disabled(!canChangeProfileLibrary)
             }
         }
         .padding(24)
@@ -505,17 +491,106 @@ struct LibraryView: View {
         #endif
     }
 
-    private func importHistory(_ file: URL) {
-        guard historyImport == nil, canChangeHistory else { return }
+    private var libraryModePicker: some View {
+        Picker(L("Ansicht", "View"), selection: $showsHistory) {
+            Text(L("Lesezeichen", "Bookmarks")).tag(false)
+            Text(L("Verlauf", "History")).tag(true)
+        }
+        .pickerStyle(.segmented)
+        .fixedSize()
+    }
+
+    private var bookmarkActions: some View {
+        Menu {
+            Button(L("Neuer Ordner …", "New Folder …"), systemImage: "folder.badge.plus") {
+                editingFolder = .init(path: nil, parent: folder, snapshot: library.bookmarkCollection)
+            }
+            Divider()
+            Button(L("Lesezeichen aus Datei importieren …", "Import Bookmarks from File …"), systemImage: "square.and.arrow.down") {
+                importSource = .bookmarks
+                imports = true
+            }
+            #if os(macOS)
+            Button(L("Aus Brave- oder Chrome-Profilordner importieren …", "Import from Brave or Chrome Profile Folder …"),
+                   systemImage: "folder") {
+                importSource = .bookmarkFolder
+                imports = true
+            }
+            .disabled(!canChangeProfileLibrary)
+            #endif
+            Button(L("Als HTML-Datei exportieren …", "Export as HTML file …"), systemImage: "square.and.arrow.up") {
+                exportDocument = BookmarksDocument(text: BookmarkFile.html(library.bookmarks, folders: library.bookmarkCollection.folders))
+                exports = true
+            }
+            .disabled(library.bookmarks.isEmpty && library.bookmarkCollection.folders.isEmpty)
+        } label: {
+            Label(L("Lesezeichen verwalten", "Manage Bookmarks"), systemImage: "ellipsis.circle")
+        }
+        .fixedSize()
+    }
+
+    private func importBookmarks(_ file: URL, source: ImportSource) {
+        guard source != .bookmarkFolder || canChangeProfileLibrary else { return }
+        let access = file.startAccessingSecurityScopedResource()
+        defer { if access { file.stopAccessingSecurityScopedResource() } }
+        let found: BookmarkCollection?
+        if source == .bookmarkFolder {
+            found = BookmarkFile.chromiumProfileFolder(file)
+        } else if file.lastPathComponent == "Bookmarks" || file.pathExtension.lowercased() == "json" {
+            found = BookmarkFile.chromiumFile(file)
+        } else {
+            found = BookmarkFile.read(file).flatMap { String(data: $0, encoding: .utf8) }.map(BookmarkFile.parse)
+        }
+        guard let found else {
+            report = source == .bookmarkFolder
+                ? L("Im gewählten Profilordner ließ sich die Datei „Bookmarks“ nicht lesen.", "Could not read the Bookmarks file in the selected profile folder.")
+                : L("Die Lesezeichendatei ließ sich nicht lesen.", "The bookmark file could not be read.")
+            return
+        }
+        let before = library.bookmarkCollection.folders.count
+        guard let added = library.importBookmarks(found.entries, folders: found.folders) else {
+            report = L("Die Lesezeichen konnten nicht gespeichert werden.", "The bookmarks could not be saved.")
+            return
+        }
+        let folders = library.bookmarkCollection.folders.count - before
+        report = L("\(added) Lesezeichen und \(folders) Ordner importiert.", "Imported \(added) bookmarks and \(folders) folders.")
+    }
+
+    @ViewBuilder private var historyActions: some View {
+        if historyImport != nil {
+            ProgressView().accessibilityLabel(L("Verlauf wird eingelesen", "Reading browsing history"))
+        } else {
+            Menu {
+                Button(L("Verlauf aus Brave oder Chrome importieren …", "Import History from Brave or Chrome …"),
+                       systemImage: "square.and.arrow.down") { explainsHistoryImport = true }
+                    .disabled(!canChangeProfileLibrary)
+                Button(L("Verlauf löschen …", "Clear History …"), systemImage: "trash", role: .destructive) {
+                    historyRange = .hour
+                    confirmsClearHistory = true
+                }
+                .disabled(!canChangeProfileLibrary || (library.history.isEmpty && session.profile.closedTabs.entries.isEmpty))
+            } label: {
+                Label(L("Verlauf verwalten", "Manage History"), systemImage: "ellipsis.circle")
+            }
+            .fixedSize()
+        }
+    }
+
+    private func importHistory(_ file: URL, source: ImportSource) {
+        guard historyImport == nil, canChangeProfileLibrary else { return }
         let deletionGeneration = library.historyDeletionGeneration
         let existing = Set(library.history.map { Library.key($0.url) })
         let excluded = session.blockedSites.union(session.forgetSites)
         let reader = Task.detached {
             let access = file.startAccessingSecurityScopedResource()
             defer { if access { file.stopAccessingSecurityScopedResource() } }
-            return try ChromiumHistory.read(file) { url in
+            func includes(_ url: URL) -> Bool {
                 !existing.contains(Library.key(url)) && Browser.site(url).map { !excluded.contains($0) } == true
             }
+            #if os(macOS)
+            if source == .historyFolder { return try ChromiumHistory.read(profileFolder: file, including: includes) }
+            #endif
+            return try ChromiumHistory.read(file, including: includes)
         }
         historyImport = Task {
             defer { historyImport = nil }
@@ -523,7 +598,7 @@ struct LibraryView: View {
                 let entries = try await withTaskCancellationHandler {
                     try await reader.value
                 } onCancel: { reader.cancel() }
-                guard !Task.isCancelled, canChangeHistory, library.historyDeletionGeneration == deletionGeneration else { return }
+                guard !Task.isCancelled, canChangeProfileLibrary, library.historyDeletionGeneration == deletionGeneration else { return }
                 guard let count = library.importHistory(entries.filter { session.allowsRetainingAddress($0.url) }) else {
                     report = L("Der Verlauf konnte nicht gespeichert werden.", "The history could not be saved.")
                     return
@@ -531,7 +606,7 @@ struct LibraryView: View {
                 report = count == 0 ? L("Keine neuen Seiten im Verlauf.", "No new pages in history.")
                                     : L("\(count) Seiten zum Verlauf hinzugefügt.", "Added \(count) pages to history.")
             } catch {
-                guard !Task.isCancelled, canChangeHistory, library.historyDeletionGeneration == deletionGeneration else { return }
+                guard !Task.isCancelled, canChangeProfileLibrary, library.historyDeletionGeneration == deletionGeneration else { return }
                 report = L("Die History-Datei ließ sich nicht lesen. Wähle eine Datei aus einem beendeten Browser.",
                            "Could not read the History file. Choose a file from a browser that has been closed.")
             }

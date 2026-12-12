@@ -75,3 +75,14 @@ extension ToolbarItemPlacement {
     UIPasteboard.general.string = text
     #endif
 }
+
+#if os(macOS)
+@MainActor func copyLocalLinkToClipboard(_ text: String) -> Bool {
+    let item = NSPasteboardItem()
+    guard item.setString(text, forType: .string),
+          item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType")) else { return false }
+    let clipboard = NSPasteboard.general
+    clipboard.prepareForNewContents(with: .currentHostOnly)
+    return clipboard.writeObjects([item])
+}
+#endif

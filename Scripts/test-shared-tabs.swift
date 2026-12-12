@@ -23,6 +23,24 @@ struct TestSharedTabs {
         let many = (1...105).map { URL(string: "https://example.org/\($0)")! }
         let bounded = try SharedTabFile.decode(SharedTabFile.encode(many))
         assert(bounded.count == 100)
+        #if os(macOS)
+        let empty = try SharedTabFile.snapshot([])
+        assert(empty == nil)
+        let snapshot = try SharedTabFile.snapshot(tabs)!
+        assert(snapshot == saved)
+        let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        let file = folder.appending(path: name)
+        try wire.write(to: file)
+        let fromFile = try SharedTabFile.read(file)
+        assert(fromFile == tabs)
+        let linked = folder.appending(path: "linked.json")
+        try FileManager.default.createSymbolicLink(at: linked, withDestinationURL: file)
+        assert((try? SharedTabFile.read(linked)) == nil)
+        try Data(count: SharedTabFile.maximumBytes + 1).write(to: file)
+        assert((try? SharedTabFile.read(file)) == nil)
+        #endif
         print("Shared tab filenames, privacy filters, parser and bounds passed")
     }
 }

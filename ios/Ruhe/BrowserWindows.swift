@@ -1,15 +1,6 @@
 import SwiftUI
 
 #if os(macOS)
-struct BrowserWindowRoute: Codable, Hashable {
-    let profileID: UUID?
-    let windowID: UUID?
-
-    static func newWindow(in profileID: UUID?) -> Self {
-        Self(profileID: profileID, windowID: UUID())
-    }
-}
-
 struct AdditionalBrowserWindow: View {
     let route: BrowserWindowRoute
     @State private var session: Session?
@@ -35,6 +26,37 @@ struct AdditionalBrowserWindow: View {
     }
 }
 
+struct RestoreBrowserWindows: ViewModifier {
+    let session: Session
+    @Environment(\.openWindow) private var openWindow
+    private static var restored = false
+
+    func body(content: Content) -> some View {
+        content.task {
+            guard !Self.restored else { return }
+            Self.restored = true
+            guard session.startupMode == .previous else { return }
+            let defaults = UserDefaults.standard
+            let profiles = NamedBrowserProfile.read(defaults.data(forKey: NamedBrowserProfile.storageKey) ?? Data())
+            for route in BrowserWindowRoute.saved(in: defaults, profiles: profiles) {
+                let profile = BrowserProfile.profile(route.profileID)
+                let tabKey = route.windowID.map { "tabs.window." + $0.uuidString } ?? "tabs"
+                guard profile.defaults.array(forKey: tabKey)?.isEmpty == false,
+                      !profile.openWindows.contains(where: { $0.windowID == route.windowID }) else { continue }
+                openWindow(id: "additional-browser", value: route)
+            }
+        }
+    }
+}
+
+final class BrowserWindowLifecycle: NSObject, NSApplicationDelegate {
+    static var isTerminating = false
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Self.isTerminating = true
+    }
+}
+
 struct BrowserWindowAnchor: NSViewRepresentable {
     let session: Session
 
@@ -45,6 +67,7 @@ struct BrowserWindowAnchor: NSViewRepresentable {
         private static weak var keyBrowserSession: Session?
         private weak var session: Session?
         private var focusObserver: NSObjectProtocol?
+        private var closeObserver: NSObjectProtocol?
         private var shortcutMonitor: Any?
 
         init(session: Session) {
@@ -57,11 +80,24 @@ struct BrowserWindowAnchor: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }
+            if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
             if let shortcutMonitor { NSEvent.removeMonitor(shortcutMonitor) }
             focusObserver = nil
+            closeObserver = nil
             shortcutMonitor = nil
             session?.nativeWindow = window
             guard let window else { return }
+            if let session, session.profile.id != nil || session.windowID != nil {
+                let route = BrowserWindowRoute(profileID: session.profile.id, windowID: session.windowID)
+                route.recordOpen(in: .standard)
+                closeObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.willCloseNotification, object: window, queue: .main
+                ) { _ in
+                    MainActor.assumeIsolated {
+                        if !BrowserWindowLifecycle.isTerminating { route.recordClose(in: .standard) }
+                    }
+                }
+            }
             if window.isKeyWindow, let session { Self.focus(session) }
             shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak session] event in
                 let handled = MainActor.assumeIsolated {
@@ -87,6 +123,7 @@ struct BrowserWindowAnchor: NSViewRepresentable {
 
         deinit {
             if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }
+            if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
             if let shortcutMonitor { NSEvent.removeMonitor(shortcutMonitor) }
         }
     }

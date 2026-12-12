@@ -26,6 +26,8 @@ struct TestChromiumHistory {
             """)
         let original = try Data(contentsOf: history)
         let found = try ChromiumHistory.read(history)
+        let fromProfile = try ChromiumHistory.read(profileFolder: folder)
+        assert(fromProfile == found)
         assert(found.count == 1 && found.first?.visits == 7 && found.first?.title == "A title 👩‍💻")
         assert(found.first?.date.timeIntervalSince1970 == 1704067200)
         let library = Library(folder: folder, defaults: .standard)

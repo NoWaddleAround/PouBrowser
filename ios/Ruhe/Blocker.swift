@@ -45,6 +45,10 @@ final class Blocker {
     @ObservationIgnored private let paused = NSHashTable<WKUserContentController>.weakObjects()
     @ObservationIgnored private let cookieProtected = NSHashTable<WKUserContentController>.weakObjects()
     @ObservationIgnored private var thirdPartyCookieRule: WKContentRuleList?
+    #if os(macOS)
+    @ObservationIgnored private let scriptProtected = NSHashTable<WKUserContentController>.weakObjects()
+    @ObservationIgnored private var thirdPartyScriptRule: WKContentRuleList?
+    #endif
     private(set) var status = L("Werbeblocker startet …", "Ad blocker starting …")
     private(set) var isUpdating = false
     /// Opens once the already-compiled lists from the store are attached, so cold-restored tabs do not load unfiltered.
@@ -133,6 +137,19 @@ final class Blocker {
         }
     }
 
+    #if os(macOS)
+    func setThirdPartyScriptProtection(on controller: WKUserContentController, enabled: Bool) {
+        guard enabled != scriptProtected.contains(controller) else { return }
+        if enabled {
+            scriptProtected.add(controller)
+            thirdPartyScriptRule.map(controller.add)
+        } else {
+            scriptProtected.remove(controller)
+            thirdPartyScriptRule.map(controller.remove)
+        }
+    }
+    #endif
+
     func start() async {
         guard !starting, !isReady else { return }
         starting = true
@@ -149,6 +166,19 @@ final class Blocker {
         } else {
             report("FILTER: Drittanbieter-Cookie-Regel konnte nicht geladen werden")
         }
+        #if os(macOS)
+        let scriptRuleID = "third-party-scripts-v1"
+        thirdPartyScriptRule = try? await store.contentRuleList(forIdentifier: scriptRuleID)
+        if thirdPartyScriptRule == nil {
+            thirdPartyScriptRule = try? await store.compileContentRuleList(forIdentifier: scriptRuleID,
+                                                                          encodedContentRuleList: TrackingProtection.thirdPartyScriptRule)
+        }
+        if let thirdPartyScriptRule {
+            scriptProtected.allObjects.forEach { $0.add(thirdPartyScriptRule) }
+        } else {
+            report("FILTER: Drittanbieter-Skriptregel konnte nicht geladen werden")
+        }
+        #endif
         if let data = try? Data(contentsOf: InstalledFilters.manifest),
            let saved = try? JSONDecoder().decode(InstalledFilters.self, from: data) {
             installed = saved

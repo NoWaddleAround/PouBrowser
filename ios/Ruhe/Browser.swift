@@ -153,15 +153,17 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     private static let desktopUserAgent =
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
-    /// Known click-tracking and campaign query parameters safe to strip on top-level GET navigations.
-    nonisolated private static let trackingParams: Set<String> = [
-        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
-        "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid",
-        "twclid", "ttclid", "yclid", "mc_eid", "igshid", "_hsenc", "_hsmi", "mkt_tok",
-    ]
-
     /// The address to remember for this tab, loaded or not yet.
     var address: URL? { url ?? deferred ?? requested }
+
+    #if os(macOS)
+    var chromeWebStoreItem: ChromeWebStore.Item? {
+        guard session.current === self, !session.isProfileHidden, !isPrivate, !isTemporaryPopup,
+              hasCommittedPage, !loading, !isLoading, let url, let view = webView, !view.isLoading,
+              view.url == url, let origin = WebsiteOrigin(url), WebsiteOrigin(committed) == origin else { return nil }
+        return ChromeWebStore.Item(page: url)
+    }
+    #endif
     var label: String {
         if let title, !title.isEmpty { return title }
         return address?.host?.replacing(/^www\./, with: "") ?? L("Neuer Tab", "New tab")
@@ -185,13 +187,26 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     /// The ad blocker for the site in front: filter lists, hidden ad areas and script rules.
     var filteringAllowed: Bool {
-        get { filteringAllowed(on: address) }
+        get {
+            #if os(macOS)
+            return canChangeSiteFiltering && filteringAllowed(on: address)
+            #else
+            return filteringAllowed(on: address)
+            #endif
+        }
         set {
+            #if os(macOS)
+            guard canChangeSiteFiltering else { return }
+            #endif
             guard let site = Self.site(address) else { return }
             session.setFiltering(allowed: newValue, on: site)
             reload()
         }
     }
+
+    #if os(macOS)
+    var canChangeSiteFiltering: Bool { session.profile.trackingProtection.rules(isPrivate: isPrivate).lists }
+    #endif
 
     /// Real popup windows for sign-ins (Google, PayPal, 3-D Secure). They open as a tab and keep `window.opener`.
     var popupsAllowed: Bool {
@@ -594,12 +609,8 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
               url.query != nil,
               var components = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let items = components.queryItems, !items.isEmpty else { return url }
-        let lowerPath = components.path.lowercased()
-        if lowerPath.contains("oauth") || lowerPath.contains("callback") || lowerPath.contains("login")
-            || lowerPath.contains("signin") || lowerPath.contains("authorize") || lowerPath.contains("sso") {
-            return url
-        }
-        let filtered = items.filter { !trackingParams.contains($0.name.lowercased()) }
+        guard !BrowserLink.isSignInPath(components.path) else { return url }
+        let filtered = items.filter { !BrowserLink.trackingParameters.contains($0.name.lowercased()) }
         guard filtered.count != items.count else { return url }
         components.queryItems = filtered.isEmpty ? nil : filtered
         return components.url ?? url
@@ -722,6 +733,9 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         if given == nil { config.websiteDataStore = isPrivate ? session.privateDataStore() : session.profile.websiteDataStore }
         config.preferences.isFraudulentWebsiteWarningEnabled = true
         #if os(macOS)
+        if #available(macOS 27, *), !Session.off("plain"), !Session.off("plainConfig"), !Session.off("plainPolicy") {
+            config.defaultWebpagePreferences.globalPrivacyControlEnabled = true
+        }
         let view = ContextMenuWebView(frame: .zero, configuration: config)
         #else
         let view = WKWebView(frame: .zero, configuration: config)
@@ -938,6 +952,9 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         preferences.allowsContentJavaScript = scriptsAllowed(on: targetURL)
         #if os(macOS)
         preferences.preferredContentMode = .desktop
+        if #available(macOS 27, *), !Session.off("plainConfig") {
+            preferences.globalPrivacyControlEnabled = true
+        }
         #else
         preferences.preferredContentMode = desktopAllowed(on: targetURL) ? .desktop : .recommended
         #endif
@@ -953,14 +970,16 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             }
         }
         let policy = decide(action)
-        if policy != .cancel {
-            #if os(macOS)
+        #if os(macOS)
+        if policy != .cancel && policy != .download {
             if session.youtubeAutoplay, action.targetFrame?.isMainFrame == true, Self.isDesktopYouTube(targetURL) {
                 Self.allowYouTubeAutoplay(preferences)
             }
-            #endif
             installFilterScript(for: action)
         }
+        #else
+        if policy != .cancel { installFilterScript(for: action) }
+        #endif
         return (policy, preferences)
     }
 
@@ -984,6 +1003,18 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
     #endif
 
+    #if os(macOS)
+    private func updateTrackingRules(for url: URL) {
+        let rules = session.profile.trackingProtection.rules(
+            isPrivate: isPrivate, isPopup: isTemporaryPopup, siteUnfiltered: !filteringAllowed(on: url),
+            permitsThirdPartyCookies: Self.site(url).map(session.thirdPartyCookieExceptions.contains) == true)
+        pageFiltered = rules.lists
+        session.blocker.setLists(on: controller, enabled: rules.lists)
+        session.blocker.setThirdPartyCookieProtection(on: controller, enabled: rules.cookies)
+        session.blocker.setThirdPartyScriptProtection(on: controller, enabled: rules.scripts)
+    }
+    #endif
+
     /// Scripts are set before the document exists, so they run ahead of everything the page loads.
     private func installFilterScript(for action: WKNavigationAction) {
         guard let url = action.request.url, let target = action.targetFrame,
@@ -991,19 +1022,21 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         if target.isMainFrame {
             applyUserAgent(for: url)
             webView?.pageZoom = session.zoom(on: Self.site(url))
+            #if os(macOS)
+            updateTrackingRules(for: url)
+            #else
             pageFiltered = filteringAllowed(on: url)
             session.blocker.setLists(on: controller, enabled: pageFiltered)
             session.blocker.setThirdPartyCookieProtection(on: controller,
                 enabled: isPrivate || Self.site(url).map(session.thirdPartyCookieExceptions.contains) != true)
+            #endif
         }
         let rules = Session.off("noPageRules") || !pageFiltered ? nil : session.blocker.pageRules
         if target.isMainFrame {
             controller.removeAllUserScripts()
             session.pageScripts(allowingPopups: popupsAllowed(on: url)).forEach(controller.addUserScript)
-            if pageFiltered {
-                controller.addUserScript(Session.privacyUserScript)
-                if session.rejectsCookies { controller.addUserScript(Session.cookieUserScript) }
-            }
+            if pageFiltered { controller.addUserScript(Session.privacyUserScript) }
+            if session.rejectsCookies, filteringAllowed(on: url) { controller.addUserScript(Session.cookieUserScript) }
             if let selectors = Self.site(url).flatMap({ session.hiddenElements[$0] }), !selectors.isEmpty {
                 controller.addUserScript(Self.hidingScript(selectors))
             }
@@ -1323,6 +1356,11 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     }
 
     func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+        #if os(macOS)
+        if navigationResponse.isForMainFrame, self.webView === webView, let committed, webView.url == committed {
+            updateTrackingRules(for: committed)
+        }
+        #endif
         started(download)
     }
 
@@ -1541,6 +1579,9 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard self.webView === webView else { return }
+        #if os(macOS)
+        if let committed, webView.url == committed, !webView.isLoading { updateTrackingRules(for: committed) }
+        #endif
         failed(error)
     }
 
@@ -2092,10 +2133,16 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         }
         """
 
+    private static let privacySignalFallback: String = {
+        #if os(macOS)
+        if #available(macOS 27, *) { return "" }
+        #endif
+        return "try { Object.defineProperty(navigator, 'globalPrivacyControl', { get: () => true, configurable: true }); } catch (_) {}"
+    }()
+
     static let pageScript = """
         (() => {
-            // Global Privacy Control signal.
-            try { Object.defineProperty(navigator, 'globalPrivacyControl', { get: () => true, configurable: true }); } catch (_) {}
+            \(privacySignalFallback)
 
             // A page that hears it got hidden pauses its video; YouTube does. To the page it stays visible.
             for (const name of ['hidden', 'webkitHidden']) Object.defineProperty(document, name, { get: () => false });

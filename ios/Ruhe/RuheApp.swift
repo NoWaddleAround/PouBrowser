@@ -1,10 +1,15 @@
 import AVFAudio
 import CryptoKit
 import SwiftUI
+#if os(macOS)
+import AppKit
+import WebKit
+#endif
 
 @main
 struct RuheApp: App {
     #if os(macOS)
+    @NSApplicationDelegateAdaptor(BrowserWindowLifecycle.self) private var windowLifecycle
     @State private var session = Session()
     #endif
 
@@ -46,7 +51,9 @@ struct RuheApp: App {
 
     var body: some Scene {
         #if os(macOS)
-        Window("PouBrowser", id: "browser") { ContentView(session: session) }
+        Window("PouBrowser", id: "browser") {
+            ContentView(session: session).modifier(RestoreBrowserWindows(session: session))
+        }
             .defaultSize(width: 1200, height: 800)
             .commands { BrowserTabCommands() }
         WindowGroup("PouBrowser", id: "additional-browser", for: BrowserWindowRoute.self) { $route in
@@ -120,7 +127,13 @@ private struct BrowserTabCommands: Commands {
         Button(L("Tab schließen", "Close Tab")) { if let tab { session?.close(tab) } }
             .keyboardShortcut(BrowserMenuShortcut.closeTab.binding)
             .disabled(tab == nil)
+        #if os(iOS)
         Divider()
+        savePageAction
+        #endif
+    }
+
+    private var savePageAction: some View {
         Button(L("Seite sichern unter …", "Save Page As …")) { Task { await tab?.savePage() } }
             .keyboardShortcut(BrowserMenuShortcut.savePage.binding)
             .disabled(!hasPage)
@@ -150,7 +163,14 @@ private struct BrowserTabCommands: Commands {
 
     var body: some Commands {
         #if os(macOS)
-        CommandGroup(replacing: .saveItem) { fileActions }
+        CommandGroup(replacing: .appInfo) {
+            Button(L("Über PouBrowser", "About PouBrowser")) {
+                let webKit = Bundle(for: WKWebView.self).object(forInfoDictionaryKey: "CFBundleVersion") as? String
+                let version = webKit.map { "WebKit \($0)" } ?? "WebKit"
+                let details = NSAttributedString(string: ProcessInfo.processInfo.operatingSystemVersionString + "\n" + version)
+                NSApp.orderFrontStandardAboutPanel(options: [.credits: details])
+            }
+        }
         CommandGroup(replacing: .newItem) {
             Button(L("Neues Fenster", "New Window")) {
                 openWindow(id: "additional-browser", value: BrowserWindowRoute.newWindow(in: session?.profile.id))
@@ -158,6 +178,8 @@ private struct BrowserTabCommands: Commands {
             .keyboardShortcut("n")
             Button(L("Browserprofile …", "Browser Profiles …")) { session?.showsProfiles = true }
                 .disabled(session == nil)
+            Divider()
+            fileActions
         }
         #else
         CommandMenu(L("Browser", "Browser")) { fileActions }
@@ -179,6 +201,11 @@ private struct BrowserTabCommands: Commands {
         }
         #endif
         CommandGroup(replacing: .printItem) {
+            #if os(macOS)
+            savePageAction
+            Button(L("Seite als PDF sichern …", "Save Page as PDF …")) { Task { await tab?.savePageAsPDF() } }
+                .disabled(!hasPage || tab?.isLoading != false)
+            #endif
             Button(L("Drucken …", "Print …")) { tab?.printPage() }
                 .keyboardShortcut(BrowserMenuShortcut.printPage.binding)
                 .disabled(!hasPage)

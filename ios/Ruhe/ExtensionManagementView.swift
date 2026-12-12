@@ -10,6 +10,7 @@ struct ExtensionManagementView: View {
     @State private var search = ""
     @State private var editingShortcut: ShortcutSelection?
     @State private var updateTarget: WKWebExtensionContext?
+    @State private var importDestination: Extensions?
 
     var body: some View {
         form
@@ -24,11 +25,14 @@ struct ExtensionManagementView: View {
             #endif
             .fileImporter(isPresented: $importsExtension, allowedContentTypes: [importType]) { result in
                 let target = updateTarget
+                let destination = importDestination
                 updateTarget = nil
-                guard case .success(let url) = result else { return }
+                importDestination = nil
+                guard case .success(let url) = result, let destination,
+                      destination === session.extensions else { return }
                 Task {
-                    if let target { await session.extensions.update(target, from: url) }
-                    else { await session.extensions.install(from: url) }
+                    if let target { await destination.update(target, from: url) }
+                    else { await destination.install(from: url) }
                 }
             }
             .alert(L("Erweiterungen", "Extensions"), isPresented: Binding(
@@ -103,14 +107,28 @@ struct ExtensionManagementView: View {
                             ProgressView(L("Update wird geprüft …", "Checking update …"))
                         } else {
                             Menu(L("Aktualisieren …", "Update …"), systemImage: "arrow.clockwise") {
+                                #if os(macOS)
+                                if session.extensions.storeItem(for: context) != nil, session.extensions.canUseStore(in: session) {
+                                    Button(L("Im Chrome Web Store nach Update suchen", "Check for Update in Chrome Web Store"),
+                                           systemImage: "arrow.clockwise") {
+                                        Task { await session.extensions.updateFromStore(context, in: session) }
+                                    }
+                                    Divider()
+                                }
+                                #endif
                                 Button(L("Ordner auswählen …", "Choose Folder …"), systemImage: "folder") {
                                     choose(.folder, replacing: context)
                                 }
                                 Button(L("ZIP-Datei auswählen …", "Choose ZIP File …"), systemImage: "doc.zipper") {
                                     choose(.zip, replacing: context)
                                 }
+                                #if os(macOS)
+                                Button(L("CRX3-Datei auswählen …", "Choose CRX3 File …"), systemImage: "doc.badge.plus") {
+                                    choose(UTType(filenameExtension: "crx") ?? .data, replacing: context)
+                                }
+                                #endif
                             }
-                            .disabled(session.extensions.updatingExtension != nil)
+                            .disabled(session.extensions.installing || session.extensions.updatingExtension != nil)
                         }
                         let requested = context.webExtension.requestedPermissions
                         let requiredPatterns = context.webExtension.allRequestedMatchPatterns
@@ -152,16 +170,35 @@ struct ExtensionManagementView: View {
                 Menu(L("Erweiterung hinzufügen …", "Add Extension …")) {
                     Button(L("Ordner auswählen …", "Choose Folder …"), systemImage: "folder") { choose(.folder) }
                     Button(L("ZIP-Datei auswählen …", "Choose ZIP File …"), systemImage: "doc.zipper") { choose(.zip) }
+                    #if os(macOS)
+                    Button(L("CRX3-Datei auswählen …", "Choose CRX3 File …"), systemImage: "doc.badge.plus") {
+                        choose(UTType(filenameExtension: "crx") ?? .data)
+                    }
+                    if session.extensions.canUseStore(in: session) {
+                        Divider()
+                        Button(L("Chrome Web Store öffnen", "Open Chrome Web Store"), systemImage: "arrow.up.right.square") {
+                            guard session.extensions.canUseStore(in: session) else { return }
+                            session.openInNewTab(URL(string: "https://chromewebstore.google.com/")!, isPrivate: false)
+                        }
+                    }
+                    #endif
                 }
+                .disabled(session.extensions.installing || session.extensions.updatingExtension != nil)
             } footer: {
+                #if os(macOS)
+                Text(L("PouBrowser unterstützt kompatible WebExtensions aus Ordnern, ZIP- und lokal ausgewählten CRX3-Dateien.",
+                       "PouBrowser supports compatible WebExtensions from folders, ZIP files and locally selected CRX3 files."))
+                #else
                 Text(L("PouBrowser unterstützt kompatible WebExtensions aus einem Ordner oder einer ZIP-Datei.",
                        "PouBrowser supports compatible WebExtensions from a folder or ZIP file."))
+                #endif
             }
         }
         .formStyle(.grouped)
     }
 
     private func choose(_ type: UTType, replacing context: WKWebExtensionContext? = nil) {
+        importDestination = session.extensions
         updateTarget = context
         importType = type
         importsExtension = true

@@ -77,6 +77,11 @@ struct TestDownloadHistory {
         let duplicate = DownloadReceipt(id: receipt.id, name: "Older.pdf", date: .distantPast)
         let encoded = try JSONEncoder().encode([receipt, invalid, duplicate])
         assert(DownloadReceipt.read(encoded).map(\.name) == ["Bericht.pdf"])
+        assert(DownloadReceipt.read(encoded).first?.folderBookmark == nil)
+        var customized = receipt
+        customized.folderBookmark = Data("test bookmark".utf8)
+        let updated = try JSONEncoder().encode([customized])
+        assert(DownloadReceipt.read(updated).first?.folderBookmark == customized.folderBookmark)
 
         let folder = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString, directoryHint: .isDirectory)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)

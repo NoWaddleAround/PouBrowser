@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 enum PageFindDirection { case forward, backward }
@@ -49,19 +50,74 @@ extension Browser {
         #endif
     }
 
-    /// Saves the page with its pictures and styles as a .webarchive into Downloads (Mac), like Chrome's "Save Page As".
+    #if os(macOS)
+    func savePageAsPDF() async {
+        guard session.current === self, !session.isProfileHidden, hasCommittedPage, !isLoading,
+              let webView, let window = webView.window, window.attachedSheet == nil else { return }
+        let revision = navigationRevision
+        let name = label.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = DownloadReceipt.fileName(name.isEmpty ? "Page.pdf" : name + ".pdf")
+        panel.directoryURL = URL.downloadsDirectory
+        if !isPrivate { try? session.downloads.withCurrentFolder { panel.directoryURL = $0 } }
+        guard await panel.beginSheetModal(for: window) == .OK, let target = panel.url else { return }
+        defer { target.stopAccessingSecurityScopedResource() }
+        func pageIsCurrent() -> Bool {
+            session.current === self && !session.isProfileHidden && navigationRevision == revision
+                && self.webView === webView && webView.window === window && !isLoading
+        }
+        do {
+            guard pageIsCurrent() else { return }
+            let folder = try DownloadTransfer.stagingFolder()
+            let staged = folder.appending(path: "Page.pdf", directoryHint: .notDirectory)
+            defer { DownloadTransfer.clean(staged) }
+            try await PagePDF.render(webView, title: name, to: staged)
+            guard pageIsCurrent() else { return }
+            try DownloadTransfer.savePageExport(Data(contentsOf: staged, options: .mappedIfSafe), to: target)
+            show(L("Seite als PDF gespeichert", "Page saved as PDF"), symbol: "checkmark.circle.fill")
+        } catch {
+            show(L("PDF konnte nicht gespeichert werden", "Could not save the PDF"), symbol: "exclamationmark.triangle.fill")
+        }
+    }
+    #endif
+
+    /// Saves the page together with the resources captured by WebKit.
     func savePage() async {
+        guard let webView else { return }
+        let revision = navigationRevision
+        let name = label.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        let fileName = DownloadReceipt.fileName(name.isEmpty ? "Page.webarchive" : name + ".webarchive")
         let data: Data? = await withCheckedContinuation { done in
-            guard let webView else { return done.resume(returning: nil) }
             webView.createWebArchiveData { done.resume(returning: try? $0.get()) }
         }
+        guard self.webView === webView, navigationRevision == revision else { return }
         guard let data else {
             show(L("Seite ließ sich nicht sichern", "Could not save the page"), symbol: "exclamationmark.triangle.fill")
             return
         }
-        let name = label.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         do {
-            try savePageArchive(data, title: name)
+            #if os(macOS)
+            guard session.current === self, let window = webView.window, window.attachedSheet == nil else { return }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.webArchive]
+            panel.canCreateDirectories = true
+            panel.nameFieldStringValue = fileName
+            panel.directoryURL = URL.downloadsDirectory
+            if !isPrivate {
+                try? session.downloads.withCurrentFolder { panel.directoryURL = $0 }
+            }
+            guard await panel.beginSheetModal(for: window) == .OK, let target = panel.url else { return }
+            defer { target.stopAccessingSecurityScopedResource() }
+            try DownloadTransfer.savePageExport(data, to: target)
+            show(L("Seite gespeichert", "Page saved"), symbol: "checkmark.circle.fill")
+            #else
+            try savePageArchive(data, fileName: fileName)
+            #endif
+        } catch DownloadTransfer.SaveError.quarantine {
+            show(L("Datei konnte nicht sicher markiert werden", "Could not quarantine the file"),
+                 symbol: "exclamationmark.shield")
         } catch {
             show(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
         }

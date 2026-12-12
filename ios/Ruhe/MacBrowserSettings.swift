@@ -11,6 +11,9 @@ struct MacBrowserSettings: View {
     @State private var isDefaultBrowser = false
     @State private var changingDefaultBrowser = false
     @State private var defaultBrowserError: String?
+    @State private var confirmsWebsiteDataClear = false
+    @State private var clearTarget: ObjectIdentifier?
+    @State private var clearedProfile: ObjectIdentifier?
 
     private let webSchemes = ["https", "http"]
 
@@ -18,8 +21,8 @@ struct MacBrowserSettings: View {
         [
             (L("Standardbrowser, Startseite, Startadresse, Suchmaschine, Tabs in der Seitenleiste, Tab-Vorschauen, Symbolleiste automatisch ausblenden, Lesezeichenleiste anzeigen, Schnellzugriffe auf der Startseite anzeigen, Websites abdunkeln, YouTube-Videos automatisch starten, Bild-in-Bild",
                "Default browser, Start page, Startup address, Search engine, Tabs in the sidebar, Tab previews, Automatically hide the toolbar, Show the bookmarks bar, Show shortcuts on the start page, Darken websites, Start YouTube videos automatically, Picture in Picture"), .general),
-            (L("Datenschutz, Nur HTTPS, Cookie-Banner ablehnen, Filterlisten aktualisieren, Passkeys",
-               "Privacy, HTTPS only, Reject cookie banners, Update filter lists, Passkeys"), .privacy),
+            (L("Datenschutz, Tracking-Schutz, Nur HTTPS, Cookie-Banner ablehnen, Filterlisten aktualisieren, Passkeys, Website-Daten und Cache löschen",
+               "Privacy, Tracking protection, HTTPS only, Reject cookie banners, Update filter lists, Passkeys, Clear website data and cache"), .privacy),
             (L("Websites, Website-Berechtigungen, Popups, JavaScript, Ausnahmen und Sperrliste",
                "Websites, site permissions, popups, JavaScript, exceptions and block list"), .websites),
             (L("Erweiterungen, Import, Berechtigungen", "Extensions, import, permissions"), .extensions),
@@ -50,6 +53,23 @@ struct MacBrowserSettings: View {
         .frame(width: 620, height: 515)
         .onChange(of: scenePhase, initial: true) { _, phase in
             if phase == .active { refreshDefaultBrowser() }
+        }
+        .alert(L("Website-Daten und Cache löschen?", "Clear Website Data and Cache?"),
+               isPresented: $confirmsWebsiteDataClear, presenting: session) { target in
+            Button(L("Löschen", "Clear"), role: .destructive) {
+                guard clearTarget == ObjectIdentifier(target), target === session, canClearWebsiteData else { return }
+                clearedProfile = nil
+                Task {
+                    guard !target.isProfileHidden, target.current?.isPrivate == false,
+                          target.current?.isTemporaryPopup == false else { return }
+                    await target.profile.websiteData.clear()
+                    clearedProfile = ObjectIdentifier(target.profile)
+                }
+            }
+            Button(L("Abbrechen", "Cancel"), role: .cancel) {}
+        } message: { target in
+            Text(L("Cookies, Website-Speicher und Cache von „\(target.profileName)“ werden gelöscht. Websites können dich abmelden.",
+                   "Cookies, website storage, and cache for “\(target.profileName)” will be cleared. Websites may sign you out."))
         }
     }
 
@@ -144,6 +164,34 @@ struct MacBrowserSettings: View {
                 Toggle(L("Cookie-Banner ablehnen", "Reject cookie banners"), isOn: $session.rejectsCookies)
                 Button(L("Website-Ausnahmen bearbeiten …", "Manage website exceptions …")) { session.settingsPane = .websites }
             }
+            Section(L("Tracking-Schutz für \(session.profileName)", "Tracking Protection for \(session.profileName)")) {
+                Picker(L("Schutzstufe", "Protection Level"), selection: Binding(
+                    get: { session.profile.trackingProtection },
+                    set: { if canChangeProfilePrivacy { session.profile.trackingProtection = $0 } }
+                )) {
+                    Text(L("Nur WebKit-Schutz", "WebKit Protection Only")).tag(TrackingProtection.system)
+                    Text(L("Einfach", "Basic")).tag(TrackingProtection.basic)
+                    Text(L("Ausgewogen", "Balanced")).tag(TrackingProtection.balanced)
+                    Text(L("Streng", "Strict")).tag(TrackingProtection.strict)
+                }
+                .disabled(!canChangeProfilePrivacy)
+                Text(L("Einfach aktiviert die Filterlisten. Ausgewogen blockiert zusätzlich Drittanbieter-Cookies. Streng blockiert auch Drittanbieter-Skripte und kann Websites beeinträchtigen. Änderungen wirken beim nächsten Laden.",
+                       "Basic enables the filter lists. Balanced also blocks third-party cookies. Strict also blocks third-party scripts and can affect websites. Changes apply on the next load."))
+                    .foregroundStyle(.secondary)
+            }
+            Section(L("Website-Daten", "Website Data")) {
+                Button(L("Website-Daten und Cache löschen …", "Clear Website Data and Cache …"), role: .destructive) {
+                    clearTarget = ObjectIdentifier(session)
+                    confirmsWebsiteDataClear = true
+                }
+                .disabled(!canClearWebsiteData)
+                if session.profile.websiteData.isClearing {
+                    ProgressView(L("Website-Daten werden gelöscht …", "Clearing website data …"))
+                } else if clearedProfile == ObjectIdentifier(session.profile), canClearWebsiteData {
+                    Text(L("Website-Daten und Cache gelöscht.", "Website data and cache cleared."))
+                        .foregroundStyle(.secondary)
+                }
+            }
             PasskeyAccessSection()
             Section(L("Filterlisten", "Filter Lists")) {
                 Text(session.blocker.status).foregroundStyle(.secondary)
@@ -154,6 +202,10 @@ struct MacBrowserSettings: View {
         .formStyle(.grouped)
     }
 
+    private var canChangeProfilePrivacy: Bool {
+        !session.isProfileHidden && session.current?.isPrivate == false && session.current?.isTemporaryPopup == false
+    }
 
+    private var canClearWebsiteData: Bool { canChangeProfilePrivacy && !session.profile.websiteData.isClearing }
 }
 #endif
