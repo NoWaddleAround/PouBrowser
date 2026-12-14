@@ -68,7 +68,13 @@ struct ContentView: View {
     private var browser: Browser { session.current }
 
     private var browserChrome: some View {
-        pages
+        #if os(macOS)
+        // Keep the toolbar and the window anchor alive when WebViewHost changes identity.
+        let content = ZStack { pages }
+        #else
+        let content = pages
+        #endif
+        return content
             // Compact mode: a strip along the top edge brings the bars out over the page.
             .overlay(alignment: .top) {
                 if isMac, session.compact {
@@ -256,6 +262,7 @@ struct ContentView: View {
             .onChange(of: ObjectIdentifier(browser)) {
                 siteConnection = nil
                 #if os(macOS)
+                showsProtection = false
                 clearHoverPreview()
                 if browser.address != nil { editing = false; finding = false }
                 focusPage()
@@ -662,9 +669,14 @@ struct ContentView: View {
         // Restore it before AppKit dispatches the first key, without replaying the event.
         if addressFocus.pending === browser || addressFocus.handled != session.addressRequests {
             addressFocus.pending = nil
-            if browser.address == nil, let window = event.window, window.firstResponder === window,
+            if browser.address == nil, let window = event.window, window.attachedSheet == nil,
                modifiers.isDisjoint(with: [.command, .control]), key != kVK_Escape, key != kVK_Tab {
-                addressFocus.apply(session.addressRequests, in: session, to: browser)
+                // A fast keystroke can arrive while the previous tab's editor is still attached.
+                let requested = addressFocus.handled != session.addressRequests
+                if requested { window.contentView?.layoutSubtreeIfNeeded() }
+                if requested || window.firstResponder === window {
+                    addressFocus.apply(session.addressRequests, in: session, to: browser)
+                }
             }
         }
         guard let editor = event.window?.firstResponder as? NSTextView, editor.isFieldEditor, !editor.hasMarkedText()
@@ -1781,6 +1793,7 @@ struct ContentView: View {
         let width: Double
         let selected: Bool
         let previewable: Bool
+        @State private var hovering = false
 
         nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.tab === rhs.tab && lhs.vertical == rhs.vertical && lhs.width == rhs.width &&
@@ -1788,21 +1801,31 @@ struct ContentView: View {
         }
 
         var body: some View {
-            owner.tabChip(tab, vertical: vertical, width: width, isCurrent: selected, previewable: previewable)
+            let showsClose = vertical || selected || hovering
+            owner.tabChip(tab, vertical: vertical, width: width, isCurrent: selected,
+                          previewable: previewable, showsClose: showsClose)
+                .onHover { hovering = $0 }
+                .accessibilityActions {
+                    if !tab.isPinned && !showsClose {
+                        Button(L("Tab schließen", "Close tab")) { owner.session.close(tab) }
+                    }
+                }
         }
     }
     #endif
 
     private func tabChip(_ tab: Browser, vertical: Bool = false, width: Double = 210,
-                         isCurrent selected: Bool? = nil, previewable: Bool = false) -> some View {
+                         isCurrent selected: Bool? = nil, previewable: Bool = false, showsClose: Bool = true) -> some View {
         let isCurrent = selected ?? (tab === session.current)
         let small = tab.isPinned && !vertical
         #if os(macOS)
         let tooltip = previewable ? "" : tab.label
+        let spacing = !vertical && width < 96 ? 2.0 : 6.0
         #else
         let tooltip = tab.label
+        let spacing = 6.0
         #endif
-        return HStack(spacing: 6) {
+        return HStack(spacing: spacing) {
             if small, tab.isPlaying || tab.isMuted {
                 Button { tab.setMuted(!tab.isMuted) } label: {
                     Image(systemName: tab.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill").font(.caption)
@@ -1849,7 +1872,7 @@ struct ContentView: View {
                 .font(.callout)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .help(tooltip)
-            if !tab.isPinned { Button { session.close(tab) } label: {
+            if !tab.isPinned && showsClose { Button { session.close(tab) } label: {
                 Image(systemName: "xmark")
                     .font(.caption2.weight(.bold))
                     .frame(width: 22, height: 22)

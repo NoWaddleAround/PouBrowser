@@ -524,6 +524,11 @@ final class Session: NSObject {
             previous?.clearNavigationActivation()
             #if os(macOS)
             previous?.dismissMacContextMenu()
+            // New tabs already request focus at creation. Returning to a start page needs it again.
+            if tab.address == nil, !tab.isTemporaryPopup, !tab.hasCommittedPage, !tab.showsFindBar,
+               recent.contains(where: { $0 === tab }) {
+                addressRequests += 1
+            }
             #else
             previous?.dismissWebPrompt()
             #endif
@@ -665,7 +670,7 @@ final class Session: NSObject {
         #endif
         let tab = Browser(session: self, isPrivate: isPrivate)
         #if os(macOS)
-        if let opener = source ?? current, opener.isPrivate == tab.isPrivate { tab.tabOpener = opener }
+        tab.rememberOpener(source ?? current)
         #endif
         if let source, let index = tabs.firstIndex(where: { $0 === source }) {
             tab.groupID = isPrivate ? nil : source.groupID
@@ -689,7 +694,7 @@ final class Session: NSObject {
         let tab = Browser(session: self, url: destination, isPrivate: isPrivate ?? origin?.isPrivate ?? false,
                           cleansDeferredURL: cleaning)
         #if os(macOS)
-        if let origin, origin.isPrivate == tab.isPrivate { tab.tabOpener = origin }
+        tab.rememberOpener(origin)
         #endif
         if !tab.isPrivate && isPrivate == nil { tab.groupID = origin?.groupID }
         if let currentIndex = tabs.firstIndex(where: { $0 === origin }) {
@@ -765,11 +770,12 @@ final class Session: NSObject {
         if tabs.isEmpty { tabs = [Browser(session: self)] }
         if tab === current {
             #if os(macOS)
-            let opener = tab.popupOpener ?? tab.tabOpener
+            let returnID = tab.popupOpener?.dragID ?? tab.returnTabID
+            select(tabs.first { $0.dragID == returnID } ?? tabs[min(index, tabs.count - 1)])
             #else
             let opener = tab.popupOpener
-            #endif
             select(opener.flatMap { parent in tabs.first { $0 === parent } } ?? tabs[min(index, tabs.count - 1)])
+            #endif
         } else { save() }
         let windows = tab.isPrivate ? [self] : profile.openWindows + [self]
         if forgetAfterClosing, let site, forgetSites.contains(site),

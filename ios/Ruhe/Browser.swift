@@ -122,7 +122,13 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     @ObservationIgnored private var popup: BrowserPopup?
     @ObservationIgnored private(set) weak var popupOpener: Browser?
     #if os(macOS)
-    @ObservationIgnored weak var tabOpener: Browser?
+    @ObservationIgnored private(set) var returnTabID: UUID?
+
+    func rememberOpener(_ opener: Browser?) {
+        // Only a private tab may remember a private origin. Never expose a WebKit opener.
+        guard let opener, opener.session === session, isPrivate || !opener.isPrivate else { return }
+        returnTabID = opener.dragID
+    }
     #endif
     var isTemporaryPopup: Bool { popup != nil }
 
@@ -514,7 +520,17 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             pendingScroll = position
         } else {
             // Prewarm the WebContent process on an idle start tab without changing its URL or history.
+            #if os(macOS)
+            // Give the address field time to take focus before WebKit starts the process.
+            let revision = navigationRevision
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self, weak view = webView] in
+                guard let self, let view, self.webView === view, self.session.current === self,
+                      self.navigationRevision == revision, self.address == nil, !view.isLoading else { return }
+                view.evaluateJavaScript("0")
+            }
+            #else
             webView.evaluateJavaScript("0")
+            #endif
         }
     }
 
