@@ -14,6 +14,9 @@ struct RuheApp: App {
     #endif
 
     init() {
+        #if os(macOS)
+        Task { await Blocker.shared.start() }
+        #endif
         // Background sound and picture-in-picture are only granted to apps whose audio counts as playback.
         #if os(iOS)
         try? AVAudioSession.sharedInstance().setCategory(.playback)
@@ -54,6 +57,7 @@ struct RuheApp: App {
         Window("PouBrowser", id: "browser") {
             ContentView(session: session).modifier(RestoreBrowserWindows(session: session))
         }
+            .windowStyle(.hiddenTitleBar)
             .defaultSize(width: 1200, height: 800)
             .commands { BrowserTabCommands() }
         WindowGroup("PouBrowser", id: "additional-browser", for: BrowserWindowRoute.self) { $route in
@@ -61,6 +65,7 @@ struct RuheApp: App {
         } defaultValue: {
             BrowserWindowRoute.newWindow(in: nil)
         }
+        .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1200, height: 800)
         Settings { MacBrowserSettings(session: BrowserProfile.lastFocusedWindow ?? session) }
         #else
@@ -243,7 +248,7 @@ private struct BrowserTabCommands: Commands {
         CommandMenu(L("Darstellung", "View")) { pageActions }
         #endif
         CommandMenu(L("Verlauf", "History")) {
-            Button(L("Zurück", "Back")) { tab?.webView?.goBack() }
+            Button(L("Zurück", "Back")) { tab?.goBack() }
                 .keyboardShortcut("[")
                 .disabled(tab?.canGoBack != true)
             Button(L("Vorwärts", "Forward")) { tab?.webView?.goForward() }
@@ -258,16 +263,22 @@ private struct BrowserTabCommands: Commands {
                     }
                 }
             }
-            Section(L("Kürzlich besucht", "Recently Visited")) {
-                ForEach(Array((session?.library.history ?? []).prefix(10).enumerated()), id: \.offset) { index, entry in
-                    Button(Self.unique(entry.title, 10 + index)) { tab?.open(entry.url) }
+            if let session, session.hasVisibleRegularTab {
+                Section(L("Kürzlich besucht", "Recently Visited")) {
+                    ForEach(Array(session.library.history.prefix(10).enumerated()), id: \.offset) { index, entry in
+                        Button(Self.unique(entry.title, 10 + index)) { tab?.open(entry.url) }
+                    }
                 }
             }
             #endif
             Divider()
             Button(L("Gesamtverlauf anzeigen", "Show Full History")) { session?.openLibrary(.history) }
                 .keyboardShortcut(BrowserMenuShortcut.history.binding)
+                #if os(macOS)
+                .disabled(session?.hasVisibleRegularTab != true)
+                #else
                 .disabled(session == nil)
+                #endif
             // Chrome has it under Fenster; Catalyst cannot add to that menu.
             Button(L("Downloads", "Downloads")) { session?.showsDownloads = true }
                 #if os(macOS)

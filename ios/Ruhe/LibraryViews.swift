@@ -14,68 +14,76 @@ struct StartPage: View {
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 18) {
-                Image(systemName: isPrivate ? "eye.slash.fill" : "globe")
-                    .font(.system(size: 36, weight: .light))
-                    .foregroundStyle(isPrivate ? Color.purple : Color.accentColor)
-                    .accessibilityHidden(true)
-                Text(isPrivate ? L("Privater Tab", "Private Tab") : "PouBrowser")
-                    .font(.largeTitle.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                    TextField(L("Adresse oder Suche", "Address or search"), text: $input)
-                        .textFieldStyle(.plain)
-                        .onSubmit { search(input) }
-                    Button(L("Öffnen", "Open"), systemImage: "arrow.right") { search(input) }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                        .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                .padding(12)
-                .background(Color.browserControlFill, in: .rect(cornerRadius: 10))
-                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.browserSeparator) }
-                .frame(maxWidth: 480)
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 56)
-            .padding(.bottom, 12)
-            .frame(maxWidth: .infinity)
-            if !isPrivate, library.showsStartPageShortcuts {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack {
-                        Text(L("Schnellzugriff", "Shortcuts")).font(.headline)
-                        Spacer()
-                        Button(L("Bearbeiten", "Edit"), systemImage: "slider.horizontal.3") { editsShortcuts = true }
-                    }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 80, maximum: 100), spacing: 12)], spacing: 20) {
-                        ForEach(library.startPageShortcuts.map(\.entry), id: \.self) { entry in
-                            Button { open(entry.url) } label: { Tile(entry: entry, icon: library.icon(for: entry.url)) }
-                                .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button(L("In neuem Tab öffnen", "Open in New Tab"), systemImage: "plus.square") { openInNewTab(entry.url) }
-                                    Button(L("Adresse kopieren", "Copy Address"), systemImage: "link") {
-                                        copyToClipboard(entry.url.absoluteString)
-                                    }
-                                }
-                        }
-                    }
-                }
-                .padding(24)
-                .frame(maxWidth: 640)
-                .frame(maxWidth: .infinity)
-            }
-            Label(status, systemImage: "shield.lefthalf.filled")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 24)
-                .padding(.bottom, 24)
+            #if os(macOS)
+            VStack { startContent }
+            #else
+            startContent
+            #endif
         }
         .background(Color.browserBackground)
         .sheet(isPresented: $editsShortcuts) { StartPageShortcuts(library: library) }
         .onChange(of: library.showsStartPageShortcuts) { _, isVisible in
             if !isVisible { editsShortcuts = false }
         }
+    }
+
+    @ViewBuilder private var startContent: some View {
+        VStack(spacing: 18) {
+            Image(systemName: isPrivate ? "eye.slash.fill" : "globe")
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(isPrivate ? Color.purple : Color.accentColor)
+                .accessibilityHidden(true)
+            Text(isPrivate ? L("Privater Tab", "Private Tab") : "PouBrowser")
+                .font(.largeTitle.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 10) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField(L("Adresse oder Suche", "Address or search"), text: $input)
+                    .textFieldStyle(.plain)
+                    .onSubmit { search(input) }
+                Button(L("Öffnen", "Open"), systemImage: "arrow.right") { search(input) }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(12)
+            .background(Color.browserControlFill, in: .rect(cornerRadius: 10))
+            .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.browserSeparator) }
+            .frame(maxWidth: 480)
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 56)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        if !isPrivate, library.showsStartPageShortcuts {
+            VStack(alignment: .leading, spacing: 20) {
+                HStack {
+                    Text(L("Schnellzugriff", "Shortcuts")).font(.headline)
+                    Spacer()
+                    Button(L("Bearbeiten", "Edit"), systemImage: "slider.horizontal.3") { editsShortcuts = true }
+                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 80, maximum: 100), spacing: 12)], spacing: 20) {
+                    ForEach(library.startPageShortcuts.map(\.entry), id: \.self) { entry in
+                        Button { open(entry.url) } label: { Tile(entry: entry, icon: library.icon(for: entry.url)) }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(L("In neuem Tab öffnen", "Open in New Tab"), systemImage: "plus.square") { openInNewTab(entry.url) }
+                                Button(L("Adresse kopieren", "Copy Address"), systemImage: "link") {
+                                    copyToClipboard(entry.url.absoluteString)
+                                }
+                            }
+                    }
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity)
+        }
+        Label(status, systemImage: "shield.lefthalf.filled")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 24)
     }
 
     private struct Tile: View {
@@ -187,6 +195,10 @@ private struct StartPageShortcuts: View {
 struct SuggestionList: View {
     let entries: [Library.Entry]
     let library: Library
+    #if os(macOS)
+    var selected: URL?
+    var openTabs: Set<URL> = []
+    #endif
     let open: (URL) -> Void
 
     var body: some View {
@@ -194,20 +206,44 @@ struct SuggestionList: View {
             ForEach(entries, id: \.self) { entry in
                 Button { open(entry.url) } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: library.isBookmarked(entry.url) ? "star.fill" : "clock")
+                        Group {
+                            #if os(macOS)
+                            if let icon = library.icon(for: entry.url) {
+                                Image(browserImage: icon).resizable().scaledToFit().frame(width: 16, height: 16)
+                            } else {
+                                Image(systemName: symbol(for: entry.url))
+                            }
+                            #else
+                            Image(systemName: symbol(for: entry.url))
+                            #endif
+                        }
                             .foregroundStyle(.secondary)
                             .frame(width: 20)
+                            #if os(macOS)
+                            .accessibilityHidden(true)
+                            #endif
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entry.title).lineLimit(1)
                             Text(Library.bare(entry.url)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer(minLength: 0)
+                        #if os(macOS)
+                        if openTabs.contains(entry.url) {
+                            Text(L("Zu Tab wechseln", "Switch to Tab")).font(.caption).foregroundStyle(.secondary)
+                        }
+                        #endif
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 9)
+                    #if os(macOS)
+                    .background(entry.url == selected ? Color.accentColor.opacity(0.18) : .clear)
+                    #endif
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
+                #if os(macOS)
+                .accessibilityValue(entry.url == selected ? L("Ausgewählt", "Selected") : "")
+                #endif
                 if entry != entries.last { Divider().padding(.leading, 46) }
             }
         }
@@ -216,6 +252,13 @@ struct SuggestionList: View {
         .frame(maxWidth: 640)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+
+    private func symbol(for url: URL) -> String {
+        #if os(macOS)
+        if openTabs.contains(url) { return "rectangle.on.rectangle" }
+        #endif
+        return library.isBookmarked(url) ? "star.fill" : "clock"
     }
 }
 
@@ -257,9 +300,7 @@ struct LibraryView: View {
     }
 
     private var library: Library { session.library }
-    private var canChangeProfileLibrary: Bool {
-        !session.isProfileHidden && session.current?.isPrivate == false && session.current?.isTemporaryPopup == false
-    }
+    private var canChangeProfileLibrary: Bool { session.hasVisibleRegularTab }
     private var needle: String { filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
     private var childFolders: [String] {
@@ -268,12 +309,12 @@ struct LibraryView: View {
     }
 
     private var rows: [Library.Entry] {
+        #if os(macOS)
+        guard !showsHistory || canChangeProfileLibrary else { return [] }
+        #endif
         let all = showsHistory ? library.history : library.bookmarks
         if needle.isEmpty { return showsHistory ? all : all.filter { $0.folderPath == folder } }
-        return all.filter {
-            $0.title.lowercased().contains(needle) || Library.bare($0.url).contains(needle)
-                || $0.folderPath.contains { $0.lowercased().contains(needle) }
-        }
+        return all.filter { $0.matchesLibrarySearch(needle) }
     }
 
     var body: some View {
@@ -353,10 +394,12 @@ struct LibraryView: View {
             .inlineNavigationTitle()
             #if os(macOS)
             .safeAreaInset(edge: .top, spacing: 0) {
-                libraryModePicker
-                    .frame(maxWidth: .infinity)
-                    .padding(8)
-                    .background(.bar)
+                if canChangeProfileLibrary {
+                    libraryModePicker
+                        .frame(maxWidth: .infinity)
+                        .padding(8)
+                        .background(.bar)
+                }
             }
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
@@ -386,7 +429,14 @@ struct LibraryView: View {
                 imports = page == .importFile
             }
             .onDisappear { historyImport?.cancel() }
-            .onChange(of: canChangeProfileLibrary) { if !canChangeProfileLibrary { historyImport?.cancel() } }
+            .onChange(of: canChangeProfileLibrary) {
+                if !canChangeProfileLibrary {
+                    historyImport?.cancel()
+                    #if os(macOS)
+                    showsHistory = false
+                    #endif
+                }
+            }
             .onChange(of: library.bookmarkCollection.folders) {
                 while !library.hasBookmarkFolder(folder) { folder.removeLast() }
             }
@@ -614,7 +664,18 @@ struct LibraryView: View {
     }
 
     private func remove(_ entry: Library.Entry) {
-        if showsHistory { library.removeHistory(entry) } else { library.removeBookmark(entry) }
+        if showsHistory {
+            #if os(macOS)
+            guard canChangeProfileLibrary else { return }
+            if !library.removeHistory(entry) {
+                report = L("Der Eintrag konnte nicht vollständig gelöscht werden.", "The entry could not be fully removed.")
+            }
+            #else
+            library.removeHistory(entry)
+            #endif
+        } else {
+            library.removeBookmark(entry)
+        }
     }
 }
 

@@ -3,6 +3,7 @@ import CoreLocation
 import PublicSuffixList
 #if os(macOS)
 import AppKit
+import Network
 #else
 import UIKit
 #endif
@@ -33,7 +34,13 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     private(set) var title: String?
     private(set) var progress = 0.0
     private(set) var isLoading = false
-    private(set) var canGoBack = false
+    private var webCanGoBack = false
+    var canGoBack: Bool {
+        #if os(macOS)
+        if canDismissPageFailure { return true }
+        #endif
+        return webCanGoBack
+    }
     private(set) var canGoForward = false
     private(set) var notice: Notice?
     private(set) var preview: Data?
@@ -44,7 +51,13 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     /// A video has played on this page, so the picture-in-picture button has something to act on.
     private(set) var hasVideo = false
     #if os(macOS)
+    static let webViewDidAttach = Notification.Name("PouBrowser.webViewDidAttach")
     let dragID = UUID()
+    private(set) var pageFailure: MacPageFailure?
+    @ObservationIgnored private var macNavigation: WKNavigation?
+    @ObservationIgnored private var nextMacRequest: URLRequest?
+    @ObservationIgnored private var macRequest: URLRequest?
+    @ObservationIgnored private var reconnectAttempt: URL?
     private var hoverPreviewAddress: URL?
     private(set) var hoverPreviewImage: BrowserImage?
     var hoverPreview: BrowserImage? {
@@ -56,8 +69,24 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         if webView == nil, !label.isEmpty { return label }
         return address?.host ?? L("Neuer Tab", "New Tab")
     }
-    var showsFindBar = false
-    var findText = ""
+    var showsFindBar = false {
+        didSet {
+            if !showsFindBar {
+                findMatch = nil
+                findRequest = nil
+            }
+        }
+    }
+    var findText = "" {
+        didSet {
+            guard findText != oldValue else { return }
+            findMatch = nil
+            if showsFindBar, !findText.isEmpty { find(.forward) }
+        }
+    }
+    var findMatch: Bool?
+    var findFocusRequest = 0
+    @ObservationIgnored var findRequest: UUID?
     @ObservationIgnored private var scrollRestoreTask: Task<Void, Never>?
     #endif
     /// Native policy decisions on the current document, kept only in the open tab.
@@ -92,6 +121,9 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     @ObservationIgnored private var last = (user: false, cross: false, url: URL?.none)
     @ObservationIgnored private var popup: BrowserPopup?
     @ObservationIgnored private(set) weak var popupOpener: Browser?
+    #if os(macOS)
+    @ObservationIgnored weak var tabOpener: Browser?
+    #endif
     var isTemporaryPopup: Bool { popup != nil }
 
     /// Where the user's finger last left the page. Only finger scrolling counts: WebKit resets the
@@ -147,6 +179,10 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     /// Back/forward list and page state of a sleeping tab.
     @ObservationIgnored private var state: Any?
+    #if os(macOS)
+    @ObservationIgnored private var sleepingHistory: [URL] = []
+    @ObservationIgnored private var sleepingHistoryGeneration: Int?
+    #endif
     /// A hidden tab that plays sound is not put to sleep.
     private(set) var isPlaying = false
 
@@ -154,7 +190,12 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
 
     /// The address to remember for this tab, loaded or not yet.
-    var address: URL? { url ?? deferred ?? requested }
+    var address: URL? {
+        #if os(macOS)
+        if let pageFailure { return pageFailure.url }
+        #endif
+        return url ?? deferred ?? requested
+    }
 
     #if os(macOS)
     var chromeWebStoreItem: ChromeWebStore.Item? {
@@ -265,28 +306,49 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     // MARK: Actions
 
-    func go(_ input: String) {
+    func go(_ input: String, inNewTab: Bool = false) {
         let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         let settings = session.profile.searchSettings
         let address: URL?
+        let cleaning: Bool
         if let shortcut = settings.shortcut(for: text) {
             address = shortcut.engine.url(for: shortcut.query)
+            cleaning = false
         } else if let url = Self.typedAddress(for: text) {
-            open(url)
-            return
+            address = url
+            cleaning = true
         } else {
             address = settings.selected.url(for: text)
+            cleaning = false
         }
         if let address {
-            open(address, cleaning: false)
+            #if os(macOS)
+            if inNewTab {
+                session.openInNewTab(address, from: self, cleaning: cleaning)
+                return
+            }
+            #endif
+            open(address, cleaning: cleaning)
         } else {
             show(L("Die Suchanfrage passt nicht zur Suchadresse.", "The search term does not fit the search address."))
         }
     }
 
     func open(_ rawURL: URL, cleaning: Bool = true) {
+        #if os(macOS)
+        reconnectAttempt = nil
+        #endif
+        loadAddress(rawURL, cleaning: cleaning)
+    }
+
+    private func loadAddress(_ rawURL: URL, cleaning: Bool) {
         guard let view = webView else { return }
+        #if os(macOS)
+        if pageFailure != nil {
+            clearPageFailure()
+        }
+        #endif
         clearNavigationActivation()
         let token = UUID()
         openRequest = token
@@ -342,6 +404,9 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     func retire() {
         #if os(macOS)
         dismissMacContextMenu()
+        macNavigation = nil
+        macRequest = nil
+        nextMacRequest = nil
         #else
         dismissWebPrompt()
         #endif
@@ -369,6 +434,10 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     func sleep() {
         guard webView != nil, !isTemporaryPopup, !session.hasPopup(from: self) else { return }
         if url != nil { state = webView.interactionState }
+        #if os(macOS)
+        sleepingHistory = navigationURLs(in: webView)
+        sleepingHistoryGeneration = session.library.historyDeletionGeneration
+        #endif
         if deferred == nil { deferred = url }
         retire()
         observations = []
@@ -379,6 +448,40 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         isPlaying = false
         log("TAB schläft: \(label)")
     }
+
+    #if os(macOS)
+    func closedTabNavigation() -> (state: Any, historyGeneration: Int)? {
+        guard !isPrivate, !isTemporaryPopup else { return nil }
+        let generation = session.library.historyDeletionGeneration
+        let urls: [URL]
+        let interaction: Any?
+        if let webView {
+            urls = navigationURLs(in: webView)
+            interaction = webView.interactionState
+        } else {
+            guard sleepingHistoryGeneration == generation else { return nil }
+            urls = sleepingHistory
+            interaction = state
+        }
+        guard let interaction, urls.count > 1, urls.allSatisfy({ url in
+            guard BrowserLink.webURL(url) != nil, let site = Self.site(url) else { return false }
+            return !session.blockedSites.contains(site) && !session.forgetSites.contains(site)
+        }) else { return nil }
+        return (interaction, generation)
+    }
+
+    private func navigationURLs(in view: WKWebView) -> [URL] {
+        let list = view.backForwardList
+        guard let current = list.currentItem else { return [] }
+        return (list.backList + [current] + list.forwardList).map(\.url)
+    }
+
+    func restoreClosedTabNavigation(_ navigation: (state: Any, historyGeneration: Int)?) {
+        if let navigation, navigation.historyGeneration == session.library.historyDeletionGeneration {
+            state = navigation.state
+        }
+    }
+    #endif
 
     private func wake() {
         makeWebView()
@@ -392,11 +495,17 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             if (session.blocker.isReady || Session.off("noLists")) && !session.profile.needsBlockListPreparation {
                 webView.interactionState = state   // brings back the back/forward list and loads the page
             } else {
+                #if os(macOS)
+                let revision = navigationRevision
+                #endif
                 Task { [weak self] in
                     guard let self else { return }
                     if !Session.off("noLists") { await self.session.blocker.waitUntilReady() }
                     await self.session.profile.prepareBlockList()
                     guard let view = self.webView, view.url == nil else { return }
+                    #if os(macOS)
+                    guard self.navigationRevision == revision else { return }
+                    #endif
                     view.interactionState = state
                 }
             }
@@ -411,6 +520,13 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func reload() {
         guard let webView else { return }
+        #if os(macOS)
+        if let failure = pageFailure {
+            if failure.reason == .crashed, failure.url == committed, webView.reload() != nil { return }
+            open(failure.url, cleaning: false)
+            return
+        }
+        #endif
         if webView.url == nil, let address {
             let position = scrollY
             open(address, cleaning: cleansDeferredURL)
@@ -419,6 +535,53 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             webView.reload()
         }
     }
+
+    func goBack() {
+        #if os(macOS)
+        if canDismissPageFailure {
+            clearPageFailure()
+            return
+        }
+        #endif
+        webView?.goBack()
+    }
+
+    #if os(macOS)
+    private var canDismissPageFailure: Bool {
+        guard let failure = pageFailure, failure.replacesCommittedPage, let committed else { return false }
+        return webView?.backForwardList.currentItem?.url == committed
+    }
+
+    private func clearPageFailure() {
+        hasCommittedPage = canDismissPageFailure
+        pageFailure = nil
+        certificateErrorOrigin = nil
+        navigationRevision = UUID()
+        notice = nil
+    }
+
+    func retryWhenNetworkReturns(_ failure: MacPageFailure) async {
+        guard failure.retryOnReconnect, !isTemporaryPopup else { return }
+        let updates = AsyncStream<Bool>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { updates.continuation.yield($0.status == .satisfied) }
+        monitor.start(queue: .global(qos: .utility))
+        defer { monitor.cancel(); updates.continuation.finish() }
+
+        var wasOffline = false
+        for await online in updates.stream {
+            guard !Task.isCancelled, pageFailure == failure, session.current === self, !session.isProfileHidden,
+                  webView?.window?.isKeyWindow != false else { return }
+            if !online { wasOffline = true }
+            if online, wasOffline || reconnectAttempt != failure.url {
+                // Start a GET through the normal policy. WebKit reload can submit a form again.
+                reconnectAttempt = failure.url
+                loadAddress(failure.url, cleaning: false)
+                return
+            }
+        }
+    }
+    #endif
 
     func refreshPopupPreference() {
         guard webView != nil, !isTemporaryPopup, !session.hasPopup(from: self) else { return }
@@ -429,6 +592,7 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         guard let webView, hasCommittedPage else { return }
         #if os(macOS)
         showsFindBar = true
+        findFocusRequest &+= 1
         #else
         webView.findInteraction?.presentFindNavigator(showingReplace: false)
         #endif
@@ -737,6 +901,7 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             config.defaultWebpagePreferences.globalPrivacyControlEnabled = true
         }
         let view = ContextMenuWebView(frame: .zero, configuration: config)
+        view.allowsMagnification = true
         #else
         let view = WKWebView(frame: .zero, configuration: config)
         #endif
@@ -790,7 +955,7 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
                 if !loading { browser.webView?.scrollView.refreshControl?.endRefreshing() }
                 #endif
             },
-            watch(view, \.canGoBack) { $0.canGoBack = $1 },
+            watch(view, \.canGoBack) { $0.webCanGoBack = $1 },
             watch(view, \.canGoForward) { $0.canGoForward = $1 },
         ]
         #if os(iOS)
@@ -857,6 +1022,14 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         guard crashes < 3 else {
             deferred = committed ?? requested   // keeps the address in the bar, so "Neu laden" has something to load
             log("SEITE stürzt wiederholt ab, kein weiteres Neuladen")
+            #if os(macOS)
+            if let url = BrowserLink.webURL(deferred ?? address) {
+                deferred = nil
+                needsReload = false
+                showPageFailure(.crashed, at: url)
+                return
+            }
+            #endif
             show(L("Die Seite stürzt immer wieder ab. Neu laden versucht es noch einmal.", "This page keeps crashing. Reload tries once more."), symbol: "exclamationmark.triangle.fill")
             return
         }
@@ -875,16 +1048,24 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         if self.webView === webView {
             title = webView.title?.isEmpty == false ? webView.title : nil
             if hoverPreviewImage == nil { capturePreview() }
+            if showsFindBar, !findText.isEmpty { find(.forward) }
         }
         #endif
         session.save()
         if !isPrivate, !isTemporaryPopup, let page = webView.url {
             session.library.visited(page, title: webView.title, countsAsVisit: true)
             if BrowserLink.webURL(page) != nil, session.library.icon(for: page) == nil {
+                #if os(macOS)
+                let library = session.library
+                let deletion = library.historyDeletionGeneration
+                #endif
                 Task { [weak self, weak webView] in
                     guard let self, let webView, webView.url == page,
                           let icon = await PageIcon.load(from: webView), webView.url == page,
                           self.webView === webView else { return }
+                    #if os(macOS)
+                    guard self.session.library === library, library.historyDeletionGeneration == deletion else { return }
+                    #endif
                     self.session.library.setIcon(icon, for: page)
                 }
             }
@@ -1206,6 +1387,10 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
                 return .cancel
             }
         }
+        #if os(macOS)
+        if user, url != reconnectAttempt { reconnectAttempt = nil }
+        nextMacRequest = user && action.request.httpMethod?.uppercased() == "GET" ? action.request : nil
+        #endif
         return Self.allowInBrowser
     }
 
@@ -1251,6 +1436,10 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         #if os(macOS)
         dismissMacContextMenu()
         discardHoverPreview()
+        macNavigation = navigation
+        macRequest = nextMacRequest
+        nextMacRequest = nil
+        findMatch = nil
         #endif
         recentNavigationActivation = nil
         certificateErrorOrigin = nil
@@ -1271,6 +1460,9 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             return
         }
         loading = true
+        #if os(macOS)
+        pageFailure = nil
+        #endif
         chainTrusted = last.user
         devConsole.invalidateEvaluation()
     }
@@ -1574,18 +1766,24 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         guard self.webView === webView else { return }
+        #if os(macOS)
+        if let navigation, let macNavigation, navigation !== macNavigation { return }
+        #endif
         failed(error)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         guard self.webView === webView else { return }
         #if os(macOS)
+        if let navigation, let macNavigation, navigation !== macNavigation { return }
         if let committed, webView.url == committed, !webView.isLoading { updateTrackingRules(for: committed) }
-        #endif
+        failed(error, provisional: true)
+        #else
         failed(error)
+        #endif
     }
 
-    private func failed(_ error: Error) {
+    private func failed(_ error: Error, provisional: Bool = false) {
         loading = false
         pendingScroll = nil
         #if os(iOS)
@@ -1593,6 +1791,15 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         #endif
         let error = error as NSError
         log("LADEFEHLER \(error.domain) \(error.code)")
+        #if os(macOS)
+        if let reason = MacPageFailure.Reason(error),
+           let url = BrowserLink.webURL((error.userInfo[NSURLErrorFailingURLErrorKey] as? URL) ?? last.url ?? address) {
+            let request = macNavigation != nil && macRequest?.url == url ? macRequest : nil
+            showPageFailure(reason, at: url, userMethod: request?.httpMethod, provisional: provisional)
+            if reason == .hostNotFound { offerArchive(of: url, because: error.localizedDescription) }
+            return
+        }
+        #endif
         // -999 and 102 are our own cancellations, already reported by the guard.
         let certificateErrors = [NSURLErrorServerCertificateUntrusted, NSURLErrorServerCertificateHasBadDate,
                                  NSURLErrorServerCertificateHasUnknownRoot, NSURLErrorServerCertificateNotYetValid,
@@ -1612,6 +1819,21 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             show(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
         }
     }
+
+    #if os(macOS)
+    private func showPageFailure(_ reason: MacPageFailure.Reason, at url: URL, userMethod: String? = nil, provisional: Bool = false) {
+        if let webView, let window = webView.window,
+           let responder = window.firstResponder as? NSView, responder.isDescendant(of: webView) {
+            window.makeFirstResponder(nil)
+        }
+        pageFailure = MacPageFailure(reason: reason, url: url, userMethod: userMethod, replacesCommittedPage: provisional && committed != nil)
+        certificateErrorOrigin = reason == .certificate ? WebsiteOrigin(url) : nil
+        navigationRevision = UUID()
+        hasCommittedPage = false
+        notice = nil
+        hoverLink = ""
+    }
+    #endif
 
     var committedPasswordOrigin: WebsiteOrigin? {
         guard session.current === self, session.acceptsPasswordInteraction, !isTemporaryPopup, hasCommittedPage,
@@ -2489,6 +2711,11 @@ extension Browser: WKWebExtensionTab {
 #if os(macOS)
 private final class ContextMenuWebView: WKWebView {
     private var contextClick: (point: CGPoint, time: TimeInterval)?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window != nil { NotificationCenter.default.post(name: Browser.webViewDidAttach, object: self) }
+    }
 
     override func rightMouseDown(with event: NSEvent) {
         rememberContextClick(event)

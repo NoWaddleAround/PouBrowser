@@ -11,8 +11,13 @@ struct AdditionalBrowserWindow: View {
                 ContentView(session: session)
                     .navigationTitle(session.windowName)
                     .onDisappear {
-                        session.closeWindow()
+                        session.save()
+                        session.flushLogNow()
                         self.session = nil
+                        // SwiftUI can still evaluate the disappearing browser hierarchy in this update.
+                        DispatchQueue.main.async {
+                            if !BrowserWindowLifecycle.isTerminating { session.closeWindow() }
+                        }
                     }
             } else {
                 ProgressView()
@@ -51,6 +56,29 @@ struct RestoreBrowserWindows: ViewModifier {
 
 final class BrowserWindowLifecycle: NSObject, NSApplicationDelegate {
     static var isTerminating = false
+    private var confirmsTermination = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if confirmsTermination { return .terminateCancel }
+        guard BrowserProfile.hasActiveDownloads else {
+            Self.isTerminating = true
+            return .terminateNow
+        }
+        confirmsTermination = true
+        defer { confirmsTermination = false }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("Downloads laufen noch", "Downloads Are Still Running")
+        alert.informativeText = L("Beim Beenden werden laufende Downloads abgebrochen.",
+                                  "Quitting cancels downloads in progress.")
+        alert.addButton(withTitle: L("Weiterladen", "Keep Downloading"))
+        let quit = alert.addButton(withTitle: L("PouBrowser beenden", "Quit PouBrowser"))
+        quit.keyEquivalent = ""
+        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        Self.isTerminating = true
+        return .terminateNow
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         Self.isTerminating = true
@@ -59,9 +87,17 @@ final class BrowserWindowLifecycle: NSObject, NSApplicationDelegate {
 
 struct BrowserWindowAnchor: NSViewRepresentable {
     let session: Session
+    let handleTextKey: (NSEvent) -> Bool
 
-    func makeNSView(context: Context) -> NSView { Anchor(session: session) }
-    func updateNSView(_ view: NSView, context: Context) {}
+    func makeNSView(context: Context) -> NSView {
+        let anchor = Anchor(session: session)
+        anchor.handleTextKey = handleTextKey
+        return anchor
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        (view as? Anchor)?.handleTextKey = handleTextKey
+    }
 
     private final class Anchor: NSView {
         private static weak var keyBrowserSession: Session?
@@ -69,6 +105,7 @@ struct BrowserWindowAnchor: NSViewRepresentable {
         private var focusObserver: NSObjectProtocol?
         private var closeObserver: NSObjectProtocol?
         private var shortcutMonitor: Any?
+        var handleTextKey: ((NSEvent) -> Bool)?
 
         init(session: Session) {
             self.session = session
@@ -85,8 +122,8 @@ struct BrowserWindowAnchor: NSViewRepresentable {
             focusObserver = nil
             closeObserver = nil
             shortcutMonitor = nil
-            session?.nativeWindow = window
             guard let window else { return }
+            session?.nativeWindow = window
             if let session, session.profile.id != nil || session.windowID != nil {
                 let route = BrowserWindowRoute(profileID: session.profile.id, windowID: session.windowID)
                 route.recordOpen(in: .standard)
@@ -99,9 +136,10 @@ struct BrowserWindowAnchor: NSViewRepresentable {
                 }
             }
             if window.isKeyWindow, let session { Self.focus(session) }
-            shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak session] event in
+            shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak session] event in
                 let handled = MainActor.assumeIsolated {
-                    guard let session, event.window === session.nativeWindow else { return false }
+                    guard let session, let window = self?.window, event.window === window else { return false }
+                    if self?.handleTextKey?(event) == true { return true }
                     return session.extensions.performShortcut(event, in: session)
                 }
                 return handled ? nil : event

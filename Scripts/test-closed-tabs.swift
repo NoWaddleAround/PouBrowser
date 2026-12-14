@@ -9,8 +9,11 @@ struct TestClosedTabs {
         let closed = ClosedTabs(defaults: defaults)
         let group = BrowserTabGroup(id: UUID(), name: "Work", collapsed: true)
         let window = UUID()
-        let work = ClosedTab(url: URL(string: "https://example.test/work?utm_source=search"), title: "Work", scroll: 42,
+        var work = ClosedTab(url: URL(string: "https://example.test/work?utm_source=search"), title: "Work", scroll: 42,
                              group: group, pinnedIndex: nil, windowID: window, cleansAddress: false)
+        #if os(macOS)
+        work.navigation = ("synthetic WebKit state", 3)
+        #endif
         let pinned = ClosedTab(url: URL(string: "https://example.test/pinned"), title: "Pinned", scroll: 0, group: nil, pinnedIndex: 0, windowID: nil)
         closed.record(work, isPrivate: false, isPopup: false)
         closed.record(pinned, isPrivate: true, isPopup: false)
@@ -18,6 +21,12 @@ struct TestClosedTabs {
         closed.record(pinned, isPrivate: false, isPopup: false)
         let restored = ClosedTabs(defaults: defaults)
         assert(restored.entries.map(\.label) == ["Work", "Pinned"])
+        #if os(macOS)
+        assert(closed.entries.first?.navigation?.historyGeneration == 3)
+        assert(restored.entries.allSatisfy { $0.navigation == nil })
+        closed.remove { _ in false }
+        assert(closed.entries.allSatisfy { $0.navigation == nil })
+        #endif
         let otherSuite = suite + ".OtherProfile"
         let otherProfile = UserDefaults(suiteName: otherSuite)!
         defer { otherProfile.removePersistentDomain(forName: otherSuite) }

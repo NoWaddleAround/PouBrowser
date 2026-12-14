@@ -1,4 +1,7 @@
 import AuthenticationServices
+#if os(macOS)
+import Security
+#endif
 import SwiftUI
 
 struct PasskeyAccessSection: View {
@@ -7,7 +10,32 @@ struct PasskeyAccessSection: View {
     @State private var state: ASAuthorizationWebBrowserPublicKeyCredentialManager.AuthorizationState?
     @State private var requesting = false
 
+    #if os(macOS)
+    private static let hasBrowserEntitlement: Bool = {
+        guard let task = SecTaskCreateFromSelf(nil) else { return false }
+        let entitlement = "com.apple.developer.web-browser.public-key-credential" as CFString
+        return SecTaskCopyValueForEntitlement(task, entitlement, nil) as? Bool == true
+    }()
+    #endif
+
     var body: some View {
+        #if os(macOS)
+        if !Self.hasBrowserEntitlement {
+            Section(L("Passkeys", "Passkeys")) {
+                LabeledContent(L("Zugriff auf Passkeys", "Passkey access"), value: L("Nicht verfügbar", "Unavailable"))
+                Text(L("Für Passkeys auf Websites fehlt PouBrowser die Freigabe von Apple.",
+                       "PouBrowser needs approval from Apple to use passkeys on websites."))
+                    .foregroundStyle(.secondary)
+            }
+        } else {
+            accessSection
+        }
+        #else
+        accessSection
+        #endif
+    }
+
+    private var accessSection: some View {
         Section(L("Passkeys", "Passkeys")) {
             if let state {
                 LabeledContent(L("Zugriff auf Passkeys", "Passkey access"), value: status(state))

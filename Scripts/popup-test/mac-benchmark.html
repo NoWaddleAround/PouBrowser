@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mac-Browsermessung</title>
+<h1 id="tab"></h1>
+<a id="open" target="_blank" rel="noopener">Mess-Tab öffnen</a>
+<output id="result" aria-live="polite"></output>
+<script>
+    const parameters = new URLSearchParams(location.search);
+    const tab = parameters.get('tab') || '1';
+    const run = parameters.get('run') || 'test';
+    document.title = `Mac-Browsermessung ${tab}`;
+    document.getElementById('tab').textContent = document.title;
+    const stateKey = `Mac-Browsermessung:${run}:last-hidden`;
+    const openingKey = `Mac-Browsermessung:${run}:opening`;
+
+    function sample(event, start) {
+        if (!start) return;
+        requestAnimationFrame(() => requestAnimationFrame(() => {
+            if (document.visibilityState !== 'visible') return;
+            const end = performance.timeOrigin + performance.now();
+            const query = new URLSearchParams({ event, run, tab, start: String(start), end: String(end) });
+            let result = `${event} ${(end - start).toFixed(1)} ms`;
+            if (event === 'new-tab') {
+                const navigation = performance.getEntriesByType('navigation')[0];
+                const request = performance.timeOrigin + navigation.requestStart;
+                result += ` (Navigation ${(performance.timeOrigin - start).toFixed(1)} ms, Anfrage ${(request - start).toFixed(1)} ms)`;
+            }
+            document.getElementById('result').textContent = result;
+            navigator.sendBeacon(`/mac-benchmark-sample?${query}`);
+        }));
+    }
+
+    const link = document.getElementById('open');
+    link.addEventListener('click', event => {
+        localStorage.setItem(openingKey, String(performance.timeOrigin + event.timeStamp));
+    });
+    link.href = `/mac-benchmark.html?${new URLSearchParams({ run, tab: 'neu' })}`;
+
+    document.addEventListener('visibilitychange', event => {
+        const time = performance.timeOrigin + event.timeStamp;
+        if (document.visibilityState === 'hidden') {
+            localStorage.setItem(stateKey, JSON.stringify({ tab, time }));
+        } else {
+            const previous = JSON.parse(localStorage.getItem(stateKey) || 'null');
+            if (previous && previous.tab !== tab && time - previous.time < 1_000) {
+                sample('tab-switch', previous.time);
+            }
+        }
+    });
+
+    if (tab === 'neu') {
+        const openedAt = Number(localStorage.getItem(openingKey));
+        localStorage.removeItem(openingKey);
+        if (openedAt && performance.timeOrigin - openedAt < 1_000) sample('new-tab', openedAt);
+    } else if (document.visibilityState === 'visible') {
+        sample('page-ready', performance.timeOrigin);
+    }
+</script>

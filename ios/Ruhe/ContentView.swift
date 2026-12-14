@@ -1,6 +1,7 @@
 import SwiftUI
 #if os(macOS)
 import AppKit
+import Carbon.HIToolbox
 #else
 import SafariServices
 import UIKit
@@ -21,6 +22,9 @@ struct ContentView: View {
     @State private var hoveredTab: Browser?
     @State private var readyHoverTab: Browser?
     @State private var hoverMouseMonitor: Any?
+    @State private var selectedAddressSuggestion: URL?
+    @State private var addressCompletion: (query: String, display: String, url: URL)?
+    @State private var addressFocus = MacAddressField.Focus()
     #else
     let selectProfile: (UUID?) -> Void
     @AppStorage("addressBarOnTop") private var addressBarOnTop = false
@@ -51,9 +55,12 @@ struct ContentView: View {
     /// Compact mode: the bars are out while the pointer is on them (or the address field is in use).
     @State private var revealsBars = false
     @State private var barsHeight = 0.0
-    @FocusState private var editing: Bool
     #if os(macOS)
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var editing = false
     @FocusState private var finding: Bool
+    #else
+    @FocusState private var editing: Bool
     #endif
     @Environment(\.scenePhase) private var scenePhase
 
@@ -65,25 +72,47 @@ struct ContentView: View {
             // Compact mode: a strip along the top edge brings the bars out over the page.
             .overlay(alignment: .top) {
                 if isMac, session.compact {
-                    if revealsBars || editing {
+                    if revealsBars || editing || session.showsDownloads {
                         macBars
                             .onGeometryChange(for: Double.self) { $0.size.height } action: { barsHeight = $0 }
                             .onHover { inside in if !inside && !editing { revealsBars = false } }
                             .transition(.move(edge: .top))
                     } else {
-                        Color.clear.frame(height: 6).contentShape(.rect).onHover { if $0 { revealsBars = true } }
+                        #if os(macOS)
+                        Color.clear.frame(height: 32).contentShape(.rect).onHover { if $0 { revealsBars = true } }
+                        #endif
                     }
                 }
             }
             .animation(.easeOut(duration: 0.2), value: revealsBars || editing)
             // Under the Mac's address field, above the iPhone's.
             .overlay(alignment: suggestionsAlignment) {
-                if !suggestions.isEmpty {
-                    SuggestionList(entries: suggestions, library: session.library) { url in
+                let entries = suggestions
+                if !entries.isEmpty {
+                    #if os(macOS)
+                    let list = SuggestionList(entries: entries, library: session.library,
+                                              selected: selectedAddressSuggestion,
+                                              openTabs: Set(entries.map(\.url).filter { addressTab(for: $0) != nil })) { url in
+                        openAddressSuggestion(url, inNewTab: false)
+                    }
+                    .padding(.top, session.compact ? barsHeight : 0)
+                    if MacBrowserPerformance.isEnabled {
+                        let query = addressCompletion?.display == address ? addressCompletion?.query ?? address : address
+                        list.onGeometryChange(for: String?.self) { $0.size.height > 0 ? query : nil } action: { laidOut in
+                            guard laidOut != nil, let start = session.suggestionTiming else { return }
+                            session.suggestionTiming = nil
+                            MacBrowserPerformance.report("suggestions", since: start)
+                        }
+                    } else {
+                        list
+                    }
+                    #else
+                    SuggestionList(entries: entries, library: session.library) { url in
                         editing = false
                         browser.open(url)
                     }
                     .padding(.top, isMac && session.compact ? barsHeight : 0)
+                    #endif
                 }
             }
             // Mac: where the link under the pointer goes, as in every desktop browser.
@@ -188,19 +217,48 @@ struct ContentView: View {
     }
 
     var body: some View {
+        #if os(macOS)
+        if let tab = session.current {
+            let view = activeBrowser.ignoresSafeArea(.container, edges: .top)
+            if MacBrowserPerformance.isEnabled {
+                let id = ObjectIdentifier(tab)
+                view.onGeometryChange(for: ObjectIdentifier?.self) {
+                    $0.size.width > 0 && $0.size.height > 0 ? id : nil
+                } action: { laidOut in
+                    guard laidOut != nil, session.current === tab else { return }
+                    MacBrowserPerformance.reportLaunch()
+                    if let timing = session.tabTiming, timing.tab == id {
+                        session.tabTiming = nil
+                        MacBrowserPerformance.report(timing.event, since: timing.start)
+                    }
+                }
+            } else {
+                view
+            }
+        }
+        #else
+        activeBrowser
+        #endif
+    }
+
+    private var activeBrowser: some View {
         browserChrome
             .animation(.easeOut(duration: 0.25), value: hidesBars)
             .onChange(of: browser.address, initial: true) {
                 siteConnection = nil
                 #if os(iOS)
                 pageShare = nil
-                #endif
                 showAddress()
+                #else
+                if !editing { showAddress() }
+                #endif
             }
             .onChange(of: ObjectIdentifier(browser)) {
                 siteConnection = nil
                 #if os(macOS)
                 clearHoverPreview()
+                if browser.address != nil { editing = false; finding = false }
+                focusPage()
                 #else
                 pageShare = nil
                 #endif
@@ -210,8 +268,24 @@ struct ContentView: View {
                 siteConnection = nil
                 #if os(iOS)
                 pageShare = nil
+                #else
+                focusPage()
                 #endif
             }
+            #if os(macOS)
+            .onReceive(NotificationCenter.default.publisher(for: Browser.webViewDidAttach)) { note in
+                if let view = note.object as? WKWebView, view === session.current?.webView { focusPage() }
+            }
+            .onChange(of: browser.hasCommittedPage) {
+                if browser.hasCommittedPage { focusPage() }
+            }
+            .onChange(of: browser.showsFindBar) {
+                if !browser.showsFindBar {
+                    finding = false
+                    focusPage()
+                }
+            }
+            #endif
             .onChange(of: session.isProfileHidden) {
                 siteConnection = nil
                 #if os(iOS)
@@ -221,6 +295,9 @@ struct ContentView: View {
             }
             .onChange(of: browser.isLoading) { siteConnection = nil }
             .onChange(of: editing) {
+                #if os(macOS)
+                if editing && browser.address == nil { return }
+                #endif
                 showAddress()
                 if editing { selectAddressText() }
             }
@@ -324,13 +401,17 @@ struct ContentView: View {
             .sheet(isPresented: Bindable(session).showsLibrary, onDismiss: { session.libraryPage = .bookmarks }) {
                 LibraryView(session: session, page: session.libraryPage) { browser.open($0) }
             }
+            #if os(iOS)
             .sheet(isPresented: Bindable(session).showsDownloads) { DownloadsView(session: session) }
+            #endif
             .sheet(isPresented: Bindable(session).showsTabSearch) { TabSearchView(session: session) }
             .sheet(isPresented: $showsQRCode) { if let url = browser.address { QRCodeView(url: url) } }
             .onChange(of: session.addressRequests) {
                 revealsBars = true   // compact mode: the field must be on screen to take the cursor
+                #if os(iOS)
                 if editing { selectAddressText() }
                 else { Task { @MainActor in editing = true } }
+                #endif
             }
             #if os(macOS)
             .onOpenURL { url in
@@ -378,7 +459,7 @@ struct ContentView: View {
             }
             #if os(macOS)
             .onDisappear { session.profile.close(session) }
-            .background { BrowserWindowAnchor(session: session) }
+            .background { BrowserWindowAnchor(session: session, handleTextKey: handleTextKey) }
             .sheet(isPresented: Bindable(session).showsProfiles) {
                 BrowserProfilesView(selectedID: session.profile.id) { id in
                     if let id {
@@ -442,6 +523,11 @@ struct ContentView: View {
         } label: {
             Label(L("Erweiterungen", "Extensions"), systemImage: "puzzlepiece.extension").iconFrame()
         }
+        #if os(macOS)
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        #endif
         .help(L("Erweiterungen", "Extensions"))
     }
 
@@ -455,29 +541,169 @@ struct ContentView: View {
 
     #if os(macOS)
     private var findBar: some View {
-        HStack {
-            TextField(L("Auf der Seite suchen", "Find on page"), text: Bindable(browser).findText)
+        let tab = browser
+        return HStack {
+            TextField(L("Auf der Seite suchen", "Find on page"), text: Bindable(tab).findText)
                 .focused($finding)
-                .onAppear { finding = true }
-                .onSubmit { browser.find(.forward) }
-            Button(L("Rückwärts suchen", "Find previous"), systemImage: "chevron.up") { browser.find(.backward) }
+                .task(id: tab.findFocusRequest) {
+                    await Task.yield()
+                    guard !Task.isCancelled, session.current === tab, tab.showsFindBar else { return }
+                    finding = true
+                    if !tab.findText.isEmpty { tab.find(.forward) }
+                }
+                .onSubmit { tab.find(.forward) }
+            if tab.findMatch == false {
+                Text(L("Nicht gefunden", "Not found")).foregroundStyle(.secondary)
+            }
+            Button(L("Rückwärts suchen", "Find previous"), systemImage: "chevron.up") { tab.find(.backward) }
                 .labelStyle(.iconOnly)
-            Button(L("Weitersuchen", "Find next"), systemImage: "chevron.down") { browser.find(.forward) }
+            Button(L("Weitersuchen", "Find next"), systemImage: "chevron.down") { tab.find(.forward) }
                 .labelStyle(.iconOnly)
-            Button(L("Fertig", "Done"), systemImage: "xmark") { browser.showsFindBar = false }
+            Button(L("Fertig", "Done"), systemImage: "xmark") { tab.showsFindBar = false }
                 .labelStyle(.iconOnly)
                 .keyboardShortcut(.cancelAction)
         }
         .padding(8)
         .background(.bar)
+        .id(tab.dragID)
     }
     #endif
 
     /// While typing something other than the open page's address.
     private var suggestions: [Library.Entry] {
         guard editing, !browser.isPrivate, address != browser.address?.absoluteString else { return [] }
+        #if os(macOS)
+        guard !session.isProfileHidden else { return [] }
+        let query = addressCompletion?.display == address ? addressCompletion?.query ?? address : address
+        let tabs = addressSuggestionTabs.compactMap { tab in
+            tab.address.map { Library.Entry(url: $0, title: tab.label, date: tab.lastSelectedAt) }
+        }
+        return session.library.macSuggestions(for: query, tabs: tabs)
+        #else
         return session.library.suggestions(for: address)
+        #endif
     }
+
+    #if os(macOS)
+    private var addressSuggestionTabs: [Browser] {
+        guard !session.isProfileHidden, !browser.isPrivate else { return [] }
+        return session.profile.openWindows.filter { !$0.isProfileHidden }.flatMap(\.tabs).filter {
+            $0 !== browser && !$0.isPrivate && !$0.isTemporaryPopup && BrowserLink.webURL($0.address) != nil
+        }
+    }
+
+    private func addressTab(for url: URL) -> Browser? {
+        addressSuggestionTabs.first { $0.address == url }
+    }
+
+    private func completeAddress(after old: String, typed text: String) {
+        if addressCompletion?.display == text { return }
+        let previous = addressCompletion?.query ?? old
+        addressCompletion = nil
+        selectedAddressSuggestion = nil
+        guard editing, text.count > previous.count || old == browser.address?.absoluteString,
+              let editor = session.nativeWindow?.firstResponder as? NSTextView, editor.isFieldEditor,
+              editor.string == text, editor.selectedRange().location == text.utf16.count, !editor.hasMarkedText(),
+              let completion = Library.macAddressCompletion(for: text, entries: suggestions) else { return }
+        addressCompletion = (text, completion.display, completion.url)
+        address = completion.display
+    }
+
+    private func openAddressSuggestion(_ url: URL, inNewTab: Bool) {
+        let tab = inNewTab ? nil : addressTab(for: url)
+        editing = false
+        if let tab {
+            tab.session.select(tab)
+            if tab.session !== session {
+                tab.session.nativeWindow?.makeKeyAndOrderFront(nil)
+                tab.webView?.window?.makeFirstResponder(tab.webView)
+            }
+        }
+        else if inNewTab { session.openInNewTab(url, from: browser) }
+        else { browser.open(url) }
+        focusPage()
+    }
+
+    private func submitAddress(inNewTab: Bool = false) {
+        if let selection = selectedAddressSuggestion, suggestions.contains(where: { $0.url == selection }) {
+            openAddressSuggestion(selection, inNewTab: inNewTab)
+        } else if let completion = addressCompletion, completion.display == address,
+                  suggestions.contains(where: { $0.url == completion.url }) {
+            openAddressSuggestion(completion.url, inNewTab: inNewTab)
+        } else {
+            let text = addressCompletion?.display == address ? addressCompletion?.query ?? address : address
+            editing = false
+            browser.go(text, inNewTab: inNewTab)
+            focusPage()
+        }
+    }
+
+    private func focusPage() {
+        guard let tab = session.current else { return }
+        Task { @MainActor in
+            applyPageFocus(to: tab)
+        }
+    }
+
+    private func applyPageFocus(to tab: Browser) {
+        guard !editing, !finding, !tab.showsFindBar, tab.hasCommittedPage, tab.session === session,
+              session.current === tab, !session.isProfileHidden,
+                  let view = tab.webView, let window = view.window,
+              window.attachedSheet == nil else { return }
+        if let responder = window.firstResponder as? NSView, responder.isDescendant(of: view) { return }
+        window.makeFirstResponder(view)
+    }
+
+    private func handleTextKey(_ event: NSEvent) -> Bool {
+        guard session.current != nil else { return false }
+        let modifiers = event.modifierFlags.intersection([.command, .control, .shift, .option])
+        let key = Int(event.keyCode)
+        // The window can lose its field editor when the outgoing WebView detaches.
+        // Restore it before AppKit dispatches the first key, without replaying the event.
+        if addressFocus.pending === browser || addressFocus.handled != session.addressRequests {
+            addressFocus.pending = nil
+            if browser.address == nil, let window = event.window, window.firstResponder === window,
+               modifiers.isDisjoint(with: [.command, .control]), key != kVK_Escape, key != kVK_Tab {
+                addressFocus.apply(session.addressRequests, in: session, to: browser)
+            }
+        }
+        guard let editor = event.window?.firstResponder as? NSTextView, editor.isFieldEditor, !editor.hasMarkedText()
+        else { return false }
+        let isReturn = key == kVK_Return || key == kVK_ANSI_KeypadEnter
+        if finding, modifiers == .shift, isReturn {
+            browser.find(.backward)
+            return true
+        }
+        guard editing, modifiers.subtracting(.option).isEmpty else { return false }
+        if isReturn {
+            submitAddress(inNewTab: event.modifierFlags.contains(.option))
+            return true
+        }
+        guard !event.modifierFlags.contains(.option) else { return false }
+        if MacBrowserPerformance.isEnabled, !browser.isPrivate, !session.isProfileHidden,
+           event.characters?.unicodeScalars.contains(where: { !CharacterSet.controlCharacters.contains($0) && $0.value < 0xF700 }) == true {
+            session.suggestionTiming = event.timestamp
+        }
+        if key == kVK_Escape {
+            editing = false
+            event.window?.makeFirstResponder(nil)
+            focusPage()
+            return true
+        }
+        if (key == kVK_RightArrow || key == kVK_End), let completion = addressCompletion {
+            addressCompletion?.query = completion.display
+            return false
+        }
+        guard key == kVK_DownArrow || key == kVK_UpArrow else { return false }
+        let entries = suggestions
+        guard !entries.isEmpty else { return false }
+        let down = key == kVK_DownArrow
+        let current = entries.firstIndex { $0.url == selectedAddressSuggestion }
+        let next = current.map { ($0 + (down ? 1 : entries.count - 1)) % entries.count } ?? (down ? 0 : entries.count - 1)
+        selectedAddressSuggestion = entries[next].url
+        return true
+    }
+    #endif
 
     private func toggleBookmark() {
         guard let url = browser.address else { return }
@@ -543,6 +769,16 @@ struct ContentView: View {
     private var page: some View {
         WebViewHost(webView: browser.webView)
             .id(ObjectIdentifier(browser.webView))   // each tab has its own web view and may replace it
+            #if os(macOS)
+            .onAppear { focusPage() }
+            .allowsHitTesting(browser.pageFailure == nil)
+            .accessibilityHidden(browser.pageFailure != nil)
+            .overlay {
+                if colorScheme == .dark && !browser.hasCommittedPage {
+                    Color.browserBackground.allowsHitTesting(false)
+                }
+            }
+            #endif
             .overlay {
                 if browser.isTemporaryPopup, browser.address == nil {
                     ProgressView(L("Anmeldefenster wird geöffnet …", "Opening sign-in window …"))
@@ -571,6 +807,11 @@ struct ContentView: View {
                     .allowsHitTesting(false)
                 }
             }
+            #if os(macOS)
+            .overlay {
+                if let failure = browser.pageFailure { failurePage(failure, for: browser) }
+            }
+            #endif
     }
 
     /// The page, or on the Mac two tabs side by side with a divider to drag.
@@ -607,11 +848,73 @@ struct ContentView: View {
                 .contentShape(.rect)
                 .onTapGesture { session.select(tab) }
         } else if let view = tab.webView {
+            #if os(macOS)
+            if let failure = tab.pageFailure {
+                failurePage(failure, for: tab)
+                    .onTapGesture { session.select(tab) }
+            } else {
+                WebViewHost(webView: view).id(ObjectIdentifier(view))
+                    .overlay {
+                        if colorScheme == .dark && !tab.hasCommittedPage {
+                            Color.browserBackground.allowsHitTesting(false)
+                        }
+                    }
+            }
+            #else
             WebViewHost(webView: view).id(ObjectIdentifier(view))
+            #endif
         } else {
             Color.browserBackground.onAppear { tab.activate() }
         }
     }
+
+    #if os(macOS)
+    private func failurePage(_ failure: MacPageFailure, for tab: Browser) -> some View {
+        let title: String
+        let symbol: String
+        switch failure.reason {
+        case .offline:
+            title = L("Keine Internetverbindung", "No Internet Connection")
+            symbol = "wifi.slash"
+        case .hostNotFound:
+            title = L("Adresse nicht gefunden", "Address Not Found")
+            symbol = "globe"
+        case .timeout:
+            title = L("Zeitüberschreitung", "Connection Timed Out")
+            symbol = "clock"
+        case .certificate:
+            title = L("Verbindung nicht privat", "Connection Not Private")
+            symbol = "exclamationmark.lock"
+        case .crashed:
+            title = L("Seite wiederholt abgestürzt", "Page Repeatedly Crashed")
+            symbol = "exclamationmark.triangle"
+        }
+        return VStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.largeTitle)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.title2.weight(.semibold))
+            Text(failure.url.host ?? "")
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Button(L("Neu laden", "Reload")) { tab.reload() }
+                .buttonStyle(.borderedProminent)
+            if failure.reason == .certificate, let origin = WebsiteOrigin(failure.url),
+               let details = tab.failedSiteConnectionDetails(origin) {
+                Button(L("Verbindungsdetails", "Connection Details")) { siteConnection = details }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color.browserBackground)
+        .task(id: appearsActive && tab === browser ? failure.id : nil) {
+            guard appearsActive, tab === browser else { return }
+            await tab.retryWhenNetworkReturns(failure)
+        }
+    }
+    #endif
 
     /// Zen's "Glance": the ⌥-clicked link in a card over the page, kept as a tab or closed again.
     private func glanceCard(_ glance: Browser) -> some View {
@@ -660,6 +963,10 @@ struct ContentView: View {
 
     /// Site name while reading, full address while editing.
     private func showAddress() {
+        #if os(macOS)
+        addressCompletion = nil
+        selectedAddressSuggestion = nil
+        #endif
         let url = browser.address
         address = (editing ? url?.absoluteString : url?.host?.replacing(/^www\./, with: "")) ?? ""
     }
@@ -1062,8 +1369,16 @@ struct ContentView: View {
 
     private var macBars: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
+            if session.verticalTabs && !session.compact {
+                windowDragArea.frame(height: 36)
+            } else {
+                tabStrip
+            }
+            #else
             if !session.verticalTabs || session.compact { tabStrip }
-            HStack(spacing: 2) {
+            #endif
+            HStack(spacing: 3) {
                 // The keyboard shortcuts of these buttons live in the menu bar (RuheApp), as in Chrome.
                 historyButton(backward: true)
                 historyButton(backward: false)
@@ -1079,7 +1394,11 @@ struct ContentView: View {
                     icon(L("Bild-in-Bild", "Picture in Picture"), "pip.enter") { browser.toggleFloat() }
                 }
                 icon(L("Lesezeichen und Verlauf", "Bookmarks and history"), "book") { session.showsLibrary = true }
+                #if os(macOS)
+                MacDownloadsButton(session: session)
+                #else
                 icon(L("Downloads", "Downloads"), "arrow.down.circle") { session.showsDownloads = true }
+                #endif
                 extensionsMenu
                 Menu {
                     Section {
@@ -1092,7 +1411,11 @@ struct ContentView: View {
                     }
                     Button(L("Neuer privater Tab", "New private tab"), systemImage: "eye.slash") {
                         session.newPrivateTab()
+                        #if os(macOS)
+                        session.addressRequests += 1
+                        #else
                         editing = true
+                        #endif
                     }
                     Section {
                         #if os(macOS)
@@ -1116,6 +1439,11 @@ struct ContentView: View {
                 } label: {
                     Label(L("Menü", "Menu"), systemImage: "line.3.horizontal").iconFrame()
                 }
+                #if os(macOS)
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                #endif
                 .help(L("Menü", "Menu"))
             }
             .padding(.horizontal, 8)
@@ -1143,7 +1471,15 @@ struct ContentView: View {
                 }
                 ForEach(session.library.bookmarks.filter { $0.folderPath.isEmpty }, id: \.self) { entry in
                     Button { browser.open(entry.url) } label: {
-                        Label(entry.title, systemImage: "globe")
+                        Label {
+                            Text(entry.title)
+                        } icon: {
+                            if let icon = session.library.icon(for: entry.url) {
+                                Image(browserImage: icon).resizable().scaledToFit().frame(width: 14, height: 14)
+                            } else {
+                                Image(systemName: "globe")
+                            }
+                        }
                             .labelStyle(.titleAndIcon)
                             .font(.caption)
                             .lineLimit(1)
@@ -1182,7 +1518,14 @@ struct ContentView: View {
                     BookmarkBarFolder(library: library, path: path + [name], open: open)
                 }
                 ForEach(entries, id: \.self) { entry in
-                    Button(entry.title) { open(entry.url) }
+                    Button { open(entry.url) } label: {
+                        Label {
+                            Text(entry.title)
+                        } icon: {
+                            if let icon = library.icon(for: entry.url) { Image(browserImage: icon) }
+                            else { Image(systemName: "globe") }
+                        }
+                    }
                 }
             } label: {
                 Label(path.last ?? "", systemImage: "folder").font(.caption).lineLimit(1)
@@ -1235,28 +1578,39 @@ struct ContentView: View {
                 }
                 #if os(macOS)
                 .onScrollGeometryChange(for: CGPoint.self, of: { $0.contentOffset }) { _, _ in clearHoverPreview() }
+                .onChange(of: tabStripWidth) { _, _ in
+                    if let tab = session.current { strip.scrollTo(ObjectIdentifier(tab)) }
+                }
                 #endif
             }
             #if os(macOS)
-            .frame(maxWidth: tabStripWidth > 0 ? visibleTabStripWidth : nil)
+            .frame(width: tabStripWidth > 0 ? min(visibleTabStripWidth, availableTabStripWidth) : nil)
             #endif
             icon(L("Neuer Tab", "New tab"), "plus") { openNewTab() }
+            #if os(macOS)
+            windowDragArea.frame(minWidth: titleDragWidth, maxWidth: .infinity)
+            #else
             Spacer(minLength: 0)
+            #endif
             icon(L("Tabs suchen", "Search tabs"), "magnifyingglass") { session.showsTabSearch = true }
         }
         #if os(macOS)
+        .padding(.leading, Self.titleLeading)
+        .padding(.trailing, Self.titleTrailing)
+        .frame(height: 36)
         .onGeometryChange(for: Double.self) { $0.size.width } action: { tabStripWidth = $0 }
-        #endif
+        #else
         .padding(.leading, 4)
         .padding(.top, 4)
         .frame(height: 40, alignment: .bottom)
+        #endif
     }
 
     private var horizontalTabWidth: Double {
         #if os(macOS)
         let pinned = visibleStripTabs.count { $0.isPinned }
         let normal = Double(max(1, visibleStripTabs.count - pinned))
-        return min(228, max(122, (tabStripWidth - 80 - Double(pinned) * 43
+        return min(220, max(60, (availableTabStripWidth - Double(pinned) * 39
             - Double(session.tabGroups.count) * 103 - 8) / normal - 3))
         #else
         return 150
@@ -1264,6 +1618,44 @@ struct ContentView: View {
     }
 
     #if os(macOS)
+    private static let titleLeading: Double = 84
+    private static let titleTrailing: Double = 5
+    fileprivate static let chromeButtonSize: Double = 30
+
+    private var titleDragWidth: Double { session.profile.id == nil ? 24 : 116 }
+
+    private var availableTabStripWidth: Double {
+        max(0, tabStripWidth - Self.titleLeading - Self.titleTrailing - 2 * Self.chromeButtonSize - titleDragWidth)
+    }
+
+    private var windowDragArea: some View {
+        Color.clear
+            .overlay(alignment: .trailing) {
+                if session.profile.id != nil {
+                    Text(session.profileName)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(maxWidth: 96, alignment: .trailing)
+                        .padding(.trailing, 10)
+                        .allowsHitTesting(false)
+                }
+            }
+            .contentShape(.rect)
+            .gesture(WindowDragGesture())
+            .allowsWindowActivationEvents()
+            .onTapGesture(count: 2) {
+                guard let window = session.nativeWindow, !window.styleMask.contains(.fullScreen) else { return }
+                switch UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") {
+                case "Minimize": window.performMiniaturize(nil)
+                case "Fill":
+                    if let frame = window.screen?.visibleFrame { window.setFrame(frame, display: true, animate: true) }
+                case "Maximize", "Zoom", nil: window.performZoom(nil)
+                default: break
+                }
+            }
+    }
+
     private struct TabHoverAnchor: PreferenceKey {
         struct Placement {
             let bounds: Anchor<CGRect>
@@ -1277,8 +1669,9 @@ struct ContentView: View {
     }
 
     private func canPreview(_ tab: Browser) -> Bool {
-        session.profile.showsTabPreviews && appearsActive && !browser.isPrivate && !tab.isPrivate && !tab.isTemporaryPopup &&
-            !session.isProfileHidden && tab !== browser && tab.session === session && session.tabs.contains { $0 === tab }
+        guard let current = session.current else { return false }
+        return session.profile.showsTabPreviews && appearsActive && !current.isPrivate && !tab.isPrivate && !tab.isTemporaryPopup &&
+            !session.isProfileHidden && tab !== current && tab.session === session && session.tabs.contains { $0 === tab }
     }
 
     private func clearHoverPreview() {
@@ -1329,7 +1722,7 @@ struct ContentView: View {
 
     private var visibleTabStripWidth: Double {
         let normalWidth = horizontalTabWidth + 3
-        let tabs = visibleStripTabs.reduce(0.0) { $0 + ($1.isPinned ? 43 : normalWidth) }
+        let tabs = visibleStripTabs.reduce(0.0) { $0 + ($1.isPinned ? 39 : normalWidth) }
         return tabs + Double(session.tabGroups.count) * 103 + 8
     }
     #endif
@@ -1344,7 +1737,10 @@ struct ContentView: View {
             let group = tab.groupID.flatMap { groups[$0] }
             if let group, leaders[group.id] === tab { groupChip(group, vertical: vertical) }
             if group?.collapsed != true || tab === browser {
-                tabChip(tab, vertical: vertical, width: width).id(ObjectIdentifier(tab))
+                MacTabCell(owner: self, tab: tab, vertical: vertical, width: width,
+                           selected: tab === browser, previewable: canPreview(tab))
+                    .equatable()
+                    .id(ObjectIdentifier(tab))
             }
         }
         #else
@@ -1376,11 +1772,33 @@ struct ContentView: View {
     }
     #endif
 
-    private func tabChip(_ tab: Browser, vertical: Bool = false, width: Double = 210) -> some View {
-        let isCurrent = tab === session.current
+    #if os(macOS)
+    // Only the old and new selection change on a tab switch. Each cell observes its own tab.
+    private struct MacTabCell: View, Equatable {
+        let owner: ContentView
+        let tab: Browser
+        let vertical: Bool
+        let width: Double
+        let selected: Bool
+        let previewable: Bool
+
+        nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.tab === rhs.tab && lhs.vertical == rhs.vertical && lhs.width == rhs.width &&
+                lhs.selected == rhs.selected && lhs.previewable == rhs.previewable
+        }
+
+        var body: some View {
+            owner.tabChip(tab, vertical: vertical, width: width, isCurrent: selected, previewable: previewable)
+        }
+    }
+    #endif
+
+    private func tabChip(_ tab: Browser, vertical: Bool = false, width: Double = 210,
+                         isCurrent selected: Bool? = nil, previewable: Bool = false) -> some View {
+        let isCurrent = selected ?? (tab === session.current)
         let small = tab.isPinned && !vertical
         #if os(macOS)
-        let tooltip = canPreview(tab) ? "" : tab.label
+        let tooltip = previewable ? "" : tab.label
         #else
         let tooltip = tab.label
         #endif
@@ -1394,10 +1812,22 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
                 .help(tooltip)
             } else if small {
-                Text(tab.label.prefix(1).uppercased())
-                    .font(.callout.weight(.semibold))
+                Group {
+                    #if os(macOS)
+                    if !tab.isPrivate, let icon = session.library.icon(for: tab.address) {
+                        Image(browserImage: icon).resizable().scaledToFit().frame(width: 16, height: 16)
+                    } else {
+                        Text(tab.label.prefix(1).uppercased()).font(.callout.weight(.semibold))
+                    }
+                    #else
+                    Text(tab.label.prefix(1).uppercased()).font(.callout.weight(.semibold))
+                    #endif
+                }
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity)
+                    #if os(macOS)
+                    .accessibilityLabel(tab.label)
+                    #endif
                     .help(tooltip)
             } else {
             if !tab.isPrivate, let icon = session.library.icon(for: tab.address) {
@@ -1431,9 +1861,9 @@ struct ContentView: View {
             .help(L("Tab schließen", "Close tab")) }
             }
         }
-        .padding(.leading, small ? 0 : 12)
-        .padding(.trailing, small ? 0 : 6)
-        .frame(width: vertical ? nil : small ? 40 : width, height: 33)
+        .padding(.leading, small ? 0 : isMac ? 7 : 12)
+        .padding(.trailing, small ? 0 : isMac ? 3 : 6)
+        .frame(width: vertical ? nil : small ? (isMac ? 36 : 40) : width, height: isMac ? 30 : 33)
         .frame(maxWidth: vertical ? .infinity : nil)
         .background(isCurrent ? Color.browserBackground : .clear, in: .rect(cornerRadius: 8))
         .overlay(alignment: .bottom) {
@@ -1449,6 +1879,10 @@ struct ContentView: View {
             session.select(tab)
         }
         #if os(macOS)
+        .overlay {
+            TabMiddleClick { session.close(tab) }
+                .accessibilityHidden(true)
+        }
         .anchorPreference(key: TabHoverAnchor.self, value: .bounds) {
             readyHoverTab === tab ? TabHoverAnchor.Placement(bounds: $0, vertical: vertical) : nil
         }
@@ -1480,7 +1914,11 @@ struct ContentView: View {
         .contextMenu {
             Button(L("Neuer Tab rechts", "New Tab to the Right"), systemImage: "plus") {
                 session.newTab(isPrivate: tab.isPrivate, after: tab)
+                #if os(macOS)
+                session.addressRequests += 1
+                #else
                 editing = true
+                #endif
             }
             if let address = BrowserLink.webURL(tab.address) {
                 Button(L("Adresse kopieren", "Copy Address"), systemImage: "link") {
@@ -1532,7 +1970,7 @@ struct ContentView: View {
             Button(tab.isPinned ? L("Tab loslösen", "Unpin Tab") : L("Tab anpinnen", "Pin Tab"),
                    systemImage: tab.isPinned ? "pin.slash" : "pin") { session.setPinned(tab, !tab.isPinned) }
             .disabled(!session.canPin(tab))
-            if tab !== session.current {
+            if !isCurrent {
                 Button(L("In geteilter Ansicht öffnen", "Open in Split View"), systemImage: "rectangle.split.2x1") { session.showSplit(with: tab) }
             }
             Divider()
@@ -1553,7 +1991,11 @@ struct ContentView: View {
 
     private func openNewTab() {
         session.newTab()
+        #if os(macOS)
+        session.addressRequests += 1
+        #else
         editing = true
+        #endif
     }
 
     private var bar: some View {
@@ -1603,7 +2045,7 @@ struct ContentView: View {
                 Button { siteConnection = browser.siteConnectionDetails() } label: {
                     Image(systemName: symbol)
                         .font(.subheadline)
-                        .frame(width: isMac ? 26 : 44, height: isMac ? 32 : 44)
+                        .frame(width: isMac ? 24 : 44, height: isMac ? 30 : 44)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -1618,8 +2060,19 @@ struct ContentView: View {
                     .frame(width: 20)
                     .accessibilityHidden(true)
             }
-            TextField(L("Adresse oder Suche", "Address or search"), text: $address)
+            Group {
+                #if os(macOS)
+                MacAddressField(session: session, tab: browser, request: session.addressRequests,
+                                focus: addressFocus, text: $address, editing: $editing,
+                                completion: addressCompletion?.display == address ? addressCompletion?.query : nil)
+                    .frame(maxWidth: .infinity)
+                #else
+                TextField(L("Adresse oder Suche", "Address or search"), text: $address)
+                #endif
+            }
+                #if os(iOS)
                 .focused($editing)
+                #endif
                 .accessibilityLabel(browser.isPrivate ? L("Privat: Adresse oder Suche", "Private: address or search") : L("Adresse oder Suche", "Address or search"))
                 .browserInputWithoutCapitalization()
                 #if os(iOS)
@@ -1627,7 +2080,11 @@ struct ContentView: View {
                 #endif
                 .autocorrectionDisabled()
                 .submitLabel(.go)
+                #if os(macOS)
+                .onChange(of: address) { old, new in completeAddress(after: old, typed: new) }
+                #else
                 .onSubmit { browser.go(address) }
+                #endif
             if !editing, session.passwords.has(browser.address) {
                 PasswordButton(browser: browser, passwords: session.passwords)
             }
@@ -1642,9 +2099,12 @@ struct ContentView: View {
                         Label(marked ? L("Lesezeichen entfernen", "Remove bookmark") : L("Lesezeichen hinzufügen", "Add bookmark"),
                               systemImage: marked ? "star.fill" : "star")
                             .labelStyle(.iconOnly)
-                            .frame(width: 32, height: 34)
+                            .frame(width: 28, height: 30)
                             .contentShape(.rect)
                     }
+                    #if os(macOS)
+                    .buttonStyle(.plain)
+                    #endif
                     .tint(marked ? .accentColor : .secondary)
                     .help(marked ? L("Lesezeichen entfernen", "Remove bookmark") : L("Lesezeichen hinzufügen", "Add bookmark"))
                 }
@@ -1654,10 +2114,11 @@ struct ContentView: View {
                     Button { showsProtection.toggle() } label: {
                         Label(L("Schutz auf dieser Seite", "Protection on this site"), systemImage: "shield.lefthalf.filled")
                             .labelStyle(.iconOnly)
-                            .frame(width: 40, height: 34)
+                            .frame(width: 32, height: 30)
                             .blockedBadge(browser.protectionLog.count)
                             .contentShape(.rect)
                     }
+                    .buttonStyle(.plain)
                     .accessibilityValue(protectionSummary)
                     .help(L("Schutz auf dieser Seite", "Protection on this site"))
                     .tint(browser.filteringAllowed ? .accentColor : .secondary)
@@ -1688,10 +2149,17 @@ struct ContentView: View {
             }
         }
         .padding(.leading, 12)
-        .frame(minHeight: isMac ? 34 : 44)
+        .frame(minHeight: isMac ? 30 : 44)
         // Purple marks a private tab, as in other browsers.
         .background(browser.isPrivate ? AnyShapeStyle(Color.purple.opacity(0.2)) : AnyShapeStyle(Color.browserControlFill),
-                    in: .rect(cornerRadius: isMac ? 17 : 12))
+                    in: .rect(cornerRadius: isMac ? 9 : 12))
+        #if os(macOS)
+        .overlay {
+            RoundedRectangle(cornerRadius: 9)
+                .strokeBorder(editing ? Color.accentColor : Color.browserSeparator.opacity(0.5), lineWidth: editing ? 2 : 1)
+                .allowsHitTesting(false)
+        }
+        #endif
         .popover(item: $siteConnection, arrowEdge: .bottom) { SiteConnectionView(connection: $0) }
     }
 
@@ -1721,6 +2189,9 @@ struct ContentView: View {
 
     private func icon(_ title: String, _ symbol: String, action: @escaping () -> Void) -> some View {
         Button(action: action) { Label(title, systemImage: symbol).iconFrame() }
+            #if os(macOS)
+            .buttonStyle(MacChromeButtonStyle())
+            #endif
             .help(title)
     }
 
@@ -1728,7 +2199,7 @@ struct ContentView: View {
         let tab = browser
         return icon(backward ? L("Zurück", "Back") : L("Vorwärts", "Forward"),
                     backward ? "chevron.backward" : "chevron.forward") {
-            if backward { tab.webView.goBack() } else { tab.webView.goForward() }
+            if backward { tab.goBack() } else { tab.webView.goForward() }
         }
         .disabled(backward ? !tab.canGoBack : !tab.canGoForward)
         .contextMenu {
@@ -1743,13 +2214,54 @@ struct ContentView: View {
         Button(action: action) {
             Label(title, systemImage: symbol)
                 .labelStyle(.iconOnly)
-                .frame(width: 40, height: 44)
+                .frame(width: isMac ? 30 : 40, height: isMac ? 30 : 44)
                 .contentShape(.rect)
         }
+        #if os(macOS)
+        .buttonStyle(MacChromeButtonStyle())
+        #endif
         .tint(.secondary)
         .help(title)
     }
 }
+
+#if os(macOS)
+private struct TabMiddleClick: NSViewRepresentable {
+    let close: () -> Void
+
+    func makeNSView(context: Context) -> MiddleClickView { MiddleClickView() }
+
+    func updateNSView(_ view: MiddleClickView, context: Context) { view.close = close }
+
+    final class MiddleClickView: NSView {
+        var close: (() -> Void)?
+
+        override func hitTest(_ point: NSPoint) -> NSView? {
+            guard NSApp.currentEvent?.type == .otherMouseDown, NSApp.currentEvent?.buttonNumber == 2 else { return nil }
+            return super.hitTest(point)
+        }
+
+        override func otherMouseDown(with event: NSEvent) {}
+
+        override func otherMouseUp(with event: NSEvent) {
+            if event.buttonNumber == 2, bounds.contains(convert(event.locationInWindow, from: nil)) { close?() }
+        }
+    }
+}
+
+struct MacChromeButtonStyle: ButtonStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @State private var hovering = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .foregroundStyle(isEnabled ? Color.primary : Color.secondary.opacity(0.6))
+            .background(hovering && isEnabled ? Color.primary.opacity(configuration.isPressed ? 0.13 : 0.07) : .clear,
+                        in: .rect(cornerRadius: 6))
+            .onHover { hovering = $0 }
+    }
+}
+#endif
 
 private extension View {
     /// The count of native browser policy decisions on the current page.
@@ -1766,10 +2278,14 @@ private extension View {
         }
     }
 
-    /// Icon-only with the 44 pt touch target; the title stays for VoiceOver.
+    /// The title stays for VoiceOver.
     func iconFrame() -> some View {
         labelStyle(.iconOnly)
+            #if os(macOS)
+            .frame(width: ContentView.chromeButtonSize, height: ContentView.chromeButtonSize)
+            #else
             .frame(width: 44, height: 44)
+            #endif
             .contentShape(.rect)
     }
 }
@@ -1799,6 +2315,84 @@ private struct LicensesView: View {
 }
 
 #if os(macOS)
+private struct MacAddressField: NSViewRepresentable {
+    let session: Session
+    let tab: Browser
+    let request: Int
+    let focus: Focus
+    @Binding var text: String
+    @Binding var editing: Bool
+    let completion: String?
+
+    @MainActor final class Focus {
+        weak var field: NSTextField?
+        weak var pending: Browser?
+        var handled = 0
+
+        func apply(_ request: Int, in session: Session, to tab: Browser) {
+            guard session.addressRequests == request, session.current === tab, !session.isProfileHidden,
+                  let field, let window = field.window, window === session.nativeWindow, window.isKeyWindow,
+                  window.attachedSheet == nil, window.makeFirstResponder(field) else { return }
+            handled = request
+            field.currentEditor()?.selectAll(nil)
+        }
+    }
+
+    final class Field: NSTextField, NSTextFieldDelegate {
+        var owner: MacAddressField?
+
+        override func becomeFirstResponder() -> Bool {
+            guard super.becomeFirstResponder() else { return false }
+            owner?.editing = true
+            return true
+        }
+
+        func controlTextDidChange(_ notification: Notification) {
+            owner?.text = stringValue
+        }
+
+        func controlTextDidEndEditing(_ notification: Notification) {
+            owner?.editing = false
+        }
+    }
+
+    func makeNSView(context: Context) -> Field {
+        let field = Field()
+        field.isBordered = false
+        field.drawsBackground = false
+        field.focusRingType = .none
+        field.lineBreakMode = .byTruncatingTail
+        field.cell?.isScrollable = true
+        field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        field.delegate = field
+        return field
+    }
+
+    func updateNSView(_ field: Field, context: Context) {
+        field.owner = self
+        focus.field = field
+        field.placeholderString = L("Adresse oder Suche", "Address or search")
+        if field.stringValue != text {
+            field.stringValue = text
+            if let completion, let editor = field.currentEditor() as? NSTextView {
+                let start = completion.utf16.count
+                editor.setSelectedRange(NSRange(location: start, length: text.utf16.count - start))
+            }
+        }
+        guard request != focus.handled else { return }
+        focus.pending = tab
+        // Wait until AppKit has detached the previous page before moving the insertion point.
+        DispatchQueue.main.async {
+            guard request != focus.handled, focus.pending === tab else { return }
+            focus.apply(request, in: session, to: tab)
+        }
+    }
+
+    static func dismantleNSView(_ field: Field, coordinator: ()) {
+        field.owner = nil
+    }
+}
+
 private struct WebViewHost: NSViewRepresentable {
     let webView: WKWebView
     func makeNSView(context: Context) -> WKWebView { webView }

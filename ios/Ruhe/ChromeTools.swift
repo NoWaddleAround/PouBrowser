@@ -5,6 +5,47 @@ import UniformTypeIdentifiers
 // What Chrome and Brave have beside the page: a downloads list, tab search, a QR code for the page and
 // bookmark import/export.
 
+#if os(macOS)
+struct MacDownloadsButton: View {
+    @Bindable var session: Session
+
+    var body: some View {
+        let list = session.downloads
+        let running = list.items.filter(\.isActive)
+        let progress = running.isEmpty ? nil : running.reduce(0.0) { $0 + $1.progress } / Double(running.count)
+        Button {
+            session.showsDownloads.toggle()
+        } label: {
+            Label(L("Downloads", "Downloads"), systemImage: "arrow.down.circle")
+                .labelStyle(.iconOnly)
+                .frame(width: 30, height: 30)
+                .contentShape(.rect)
+                .overlay(alignment: .bottom) {
+                    if let progress {
+                        ProgressView(value: progress > 0 ? progress : nil)
+                            .progressViewStyle(.linear)
+                            .controlSize(.mini)
+                            .frame(width: 19)
+                            .padding(.bottom, 1)
+                            .accessibilityHidden(true)
+                            .allowsHitTesting(false)
+                    }
+                }
+        }
+        .buttonStyle(MacChromeButtonStyle())
+        .accessibilityValue(progress.map { value in
+            value > 0 ? value.formatted(.percent.precision(.fractionLength(0)))
+                : L("Download läuft", "Download in progress")
+        } ?? "")
+        .help(L("Downloads", "Downloads"))
+        .popover(isPresented: $session.showsDownloads, arrowEdge: .bottom) {
+            DownloadsView(session: session)
+                .id(ObjectIdentifier(list))
+        }
+    }
+}
+#endif
+
 struct DownloadsView: View {
     let session: Session
     @Environment(\.dismiss) private var dismiss
@@ -101,7 +142,7 @@ struct DownloadsView: View {
             }
         }
         #if os(macOS)
-        .frame(minWidth: 520, minHeight: 320)
+        .frame(width: 390, height: min(390, max(180, 96 + CGFloat(shown.count) * 47)))
         #endif
         .alert(L("Datei konnte nicht geöffnet werden", "Could not open the file"), isPresented: $unavailable) {
             Button("OK", role: .cancel) {}

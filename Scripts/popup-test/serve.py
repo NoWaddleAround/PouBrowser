@@ -9,8 +9,10 @@ Open /clicks.html to compare primary click, a new tab, Cmd-click, and secondary 
 Open /gpc to check the Global Privacy Control signal for a document, its subframe, and a fetch.
 Open /download-range.bin for a slow attachment with byte ranges. With ?replace=1 the server sends a changed
 complete file when the browser requests a range. Each response records its HTTP status in the server log.
+Open /download-range.bin?quit=1 in the macOS test build to keep a transfer active for the quit dialog.
 """
 import http.server, os, time
+from urllib.parse import parse_qs, urlsplit
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
 class H(http.server.SimpleHTTPRequestHandler):
     def do_GET(self):
@@ -71,11 +73,34 @@ class H(http.server.SimpleHTTPRequestHandler):
             self.send_header('Content-Length', str(len(payload)))
             self.end_headers()
             self.wfile.write(payload)
-        elif self.path in ('/download-range.bin', '/download-range.bin?replace=1'):
+        elif self.path in ('/download-range.bin', '/download-range.bin?replace=1', '/download-range.bin?quit=1'):
             self.slow_download()
         else: super().do_GET()
 
     def do_POST(self):
+        destination = urlsplit(self.path)
+        if destination.path == '/mac-benchmark-sample':
+            try:
+                query = parse_qs(destination.query, max_num_fields=5)
+            except ValueError:
+                self.send_error(400)
+                return
+            if set(query) == {'event', 'run', 'tab', 'start', 'end'} and all(len(values) == 1 for values in query.values()):
+                values = {key: items[0] for key, items in query.items()}
+                event, run, tab = (values[key] for key in ('event', 'run', 'tab'))
+                if event in ('page-ready', 'new-tab', 'tab-switch') and run.isalnum() and (tab.isdecimal() or tab == 'neu'):
+                    try:
+                        start, end = (float(values[key]) for key in ('start', 'end'))
+                    except ValueError:
+                        pass
+                    else:
+                        if 0 <= end - start <= 60_000 and len(run) <= 24 and len(tab) <= 3:
+                            print(f'MacBenchmark {run} {tab} {event} {start:.3f} {end:.3f} {end-start:.3f}', flush=True)
+                            self.send_response(204)
+                            self.end_headers()
+                            return
+            self.send_error(400)
+            return
         if self.path != '/popup-flow-post':
             self.send_error(404)
             return
@@ -124,11 +149,12 @@ class H(http.server.SimpleHTTPRequestHandler):
         self.send_header('ETag', tag)
         self.end_headers()
         chunk = version * (64 * 1024)
+        delay = 0.8 if self.path.endswith('?quit=1') else 0.08
         try:
             while start < length:
                 self.wfile.write(chunk[:length - start])
                 start += len(chunk)
-                time.sleep(0.08)
+                time.sleep(delay)
         except (BrokenPipeError, ConnectionResetError):
             pass
 

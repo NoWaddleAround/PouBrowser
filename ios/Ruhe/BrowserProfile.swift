@@ -7,6 +7,15 @@ final class BrowserProfile {
     private static var named = [UUID: BrowserProfile]()
     static var lastFocusedWindow: Session? { main.activeWindow }
 
+    #if os(macOS)
+    static var hasActiveDownloads: Bool {
+        ([main] + Array(named.values)).contains { profile in
+            profile.downloads.items.contains(where: \.isActive) ||
+                profile.openWindows.contains { $0.privateDownloads.items.contains(where: \.isActive) }
+        }
+    }
+    #endif
+
     static func profile(_ id: UUID?) -> BrowserProfile {
         guard let id else { return main }
         if let profile = named[id] { return profile }

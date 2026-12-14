@@ -22,6 +22,7 @@
     <true/>
     <key>keychain-access-groups</key>
     <array>
+        <string>$(AppIdentifierPrefix)com.nowaddlearound.poubrowser</string>
         <string>$(AppIdentifierPrefix)com.nowaddlearound.ruhe</string>
     </array>
 </dict>

@@ -206,6 +206,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 15.4;
 				POUBROWSER_IOS_ENTITLEMENTS = Ruhe.entitlements;
 				PRODUCT_BUNDLE_IDENTIFIER = com.nowaddlearound.ruhe;
+				"PRODUCT_BUNDLE_IDENTIFIER[sdk=macosx*]" = com.nowaddlearound.poubrowser;
 				PRODUCT_MODULE_NAME = Ruhe;
 				PRODUCT_NAME = PouBrowser;
 				SWIFT_EMIT_LOC_STRINGS = NO;
@@ -246,6 +247,7 @@
 				MACOSX_DEPLOYMENT_TARGET = 15.4;
 				POUBROWSER_IOS_ENTITLEMENTS = Ruhe.entitlements;
 				PRODUCT_BUNDLE_IDENTIFIER = com.nowaddlearound.ruhe;
+				"PRODUCT_BUNDLE_IDENTIFIER[sdk=macosx*]" = com.nowaddlearound.poubrowser;
 				PRODUCT_MODULE_NAME = Ruhe;
 				PRODUCT_NAME = PouBrowser;
 				SWIFT_EMIT_LOC_STRINGS = NO;

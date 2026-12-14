@@ -126,9 +126,19 @@ extension Browser {
     func find(_ direction: PageFindDirection? = nil) {
         #if os(macOS)
         guard let direction, !findText.isEmpty else { return findInPage() }
+        guard let webView, hasCommittedPage else { return }
         let configuration = WKFindConfiguration()
         configuration.backwards = direction == .backward
-        webView?.find(findText, configuration: configuration) { _ in }
+        configuration.wraps = true
+        let query = findText
+        let revision = navigationRevision
+        let request = UUID()
+        findRequest = request
+        webView.find(query, configuration: configuration) { [weak self, weak webView] result in
+            guard let self, let webView, self.webView === webView, self.findText == query,
+                  self.navigationRevision == revision, self.findRequest == request, self.showsFindBar else { return }
+            self.findMatch = result.matchFound
+        }
         #else
         guard let finder = webView?.findInteraction else { return }
         switch direction {

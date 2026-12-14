@@ -11,6 +11,14 @@ struct ClosedTab: Codable, Identifiable {
     var windowID: UUID?
     var cleansAddress: Bool? = nil
     var closedAt: Date? = nil
+    #if os(macOS)
+    var navigation: (state: Any, historyGeneration: Int)? = nil
+
+    // WebKit's interaction state can include form data and stays in memory.
+    private enum CodingKeys: String, CodingKey {
+        case id, url, title, scroll, group, pinnedIndex, windowID, cleansAddress, closedAt
+    }
+    #endif
 
     var label: String {
         title.flatMap { $0.isEmpty ? nil : $0 } ?? url?.host() ?? L("Neuer Tab", "New Tab")
@@ -82,6 +90,10 @@ final class ClosedTabs {
     }
 
     func remove(where excludes: (ClosedTab) -> Bool) {
+        #if os(macOS)
+        // A removed site could also be in another closed tab's back/forward list.
+        for index in entries.indices where entries[index].navigation != nil { entries[index].navigation = nil }
+        #endif
         let kept = entries.filter { !excludes($0) }
         guard kept.count != entries.count else { return }
         entries = kept

@@ -7,7 +7,7 @@ if [ "$#" -ne 1 ] || [ ! -d "$1/Contents" ]; then
 fi
 
 app=$1
-requirement='anchor apple generic and identifier "com.nowaddlearound.ruhe" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "L2TPUYTB82"'
+requirement='anchor apple generic and identifier "com.nowaddlearound.poubrowser" and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "L2TPUYTB82"'
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 

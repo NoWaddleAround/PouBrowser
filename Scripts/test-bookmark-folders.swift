@@ -62,6 +62,15 @@ struct TestBookmarkFolders {
         try FileManager.default.createDirectory(at: historyFile, withIntermediateDirectories: false)
         assert(!reopenedHistory.clearHistory(since: older.date))
         assert(reopenedHistory.history == [older])
+        let shortcuts = reopenedHistory.quickLinks
+        assert(!reopenedHistory.removeHistory(older))
+        assert(reopenedHistory.history == [older] && reopenedHistory.quickLinks == shortcuts)
+        assert(!reopenedHistory.forgetHistory(of: "example.test"))
+        assert(reopenedHistory.history == [older] && reopenedHistory.quickLinks == shortcuts)
+        try FileManager.default.removeItem(at: historyFile)
+        assert(reopenedHistory.removeHistory(older))
+        assert(reopenedHistory.history.isEmpty && reopenedHistory.quickLinks?.count == 1)
+        assert(Library(folder: historyFolder, defaults: historyDefaults).history.isEmpty)
         let chromiumFile = folder.appending(path: "Bookmarks")
         let chromiumSource = """
             {"roots":{"bookmark_bar":{"name":"Bookmarks bar","children":[{"name":"Work","children":[
