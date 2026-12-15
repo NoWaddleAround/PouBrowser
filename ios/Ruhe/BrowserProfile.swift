@@ -14,6 +14,12 @@ final class BrowserProfile {
                 profile.openWindows.contains { $0.privateDownloads.items.contains(where: \.isActive) }
         }
     }
+
+    static func flushPendingSaves() {
+        for profile in [main] + Array(named.values) {
+            for window in profile.openWindows { window.flushPendingSave() }
+        }
+    }
     #endif
 
     static func profile(_ id: UUID?) -> BrowserProfile {

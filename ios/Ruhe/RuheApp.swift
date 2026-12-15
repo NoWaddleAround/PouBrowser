@@ -462,6 +462,10 @@ private struct CurrentTabMenuItems: View {
             if let tab { session?.setPinned(tab, !tab.isPinned) }
         }
         .disabled(tab.flatMap { session?.canPin($0) } != true)
+        Button(tab?.keepsAwake == true ? L("Tab wieder einschlafen lassen", "Allow Tab to Sleep") : L("Tab wach halten", "Keep Tab Awake")) {
+            tab?.keepsAwake.toggle()
+        }
+        .disabled(tab == nil)
         Button(L("Tab nach links verschieben", "Move Tab Left")) { moveTab(by: -1) }
             .keyboardShortcut(.leftArrow, modifiers: [.command, .option, .shift])
             .disabled(tab.flatMap { session?.adjacentTab(to: $0, by: -1) } == nil)

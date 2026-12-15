@@ -49,4 +49,10 @@ if ! mv "$candidate" "$installed"; then
     exit 1
 fi
 rmdir "$staging"
+desktop_link="$HOME/Desktop/PouBrowser.app"
+if [ -L "$desktop_link" ] || [ ! -e "$desktop_link" ]; then
+    ln -sfn "$installed" "$desktop_link"
+else
+    printf 'Hinweis: %s ist kein Symlink und wurde nicht überschrieben.\n' "$desktop_link" >&2
+fi
 printf 'Installiert unter %s\n' "$installed"

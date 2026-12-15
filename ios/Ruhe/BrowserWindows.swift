@@ -82,6 +82,7 @@ final class BrowserWindowLifecycle: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         Self.isTerminating = true
+        BrowserProfile.flushPendingSaves()
     }
 }
 

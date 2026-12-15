@@ -53,6 +53,7 @@ final class Session: NSObject {
     @ObservationIgnored private var memoryPressureSource: DispatchSourceMemoryPressure?
     @ObservationIgnored private var spareWebView: (webView: WKWebView, controller: WKUserContentController, handler: WeakMessageHandler)?
     @ObservationIgnored private var spareTask: Task<Void, Never>?
+    @ObservationIgnored private var pendingSave: DispatchWorkItem?
     var windowNumber: Int?
     var readerRequests = 0
     var pinsStayOnDomain: Bool {
@@ -658,8 +659,10 @@ final class Session: NSObject {
         for old in recent.dropFirst(Self.awake) where !old.isPlaying && !old.keepsAwake && !split.contains(where: { $0 === old }) { old.sleep() }
         #if os(macOS)
         for old in recent.dropFirst(24) where old.hoverPreviewImage != nil { old.discardHoverPreview() }
-        #endif
+        scheduleSave()
+        #else
         save()
+        #endif
     }
 
     func selectAdjacentTab(by offset: Int) {
@@ -909,6 +912,7 @@ final class Session: NSObject {
 
     #if os(macOS)
     func closeWindow() {
+        flushPendingSave()
         memoryPressureSource?.cancel()
         memoryPressureSource = nil
         discardSpareWebView()
@@ -1176,7 +1180,30 @@ final class Session: NSObject {
 
     /// Remembers the open tabs and reading positions for the next start, which may come sooner than
     /// the user thinks: iOS ends apps in the background when memory runs short.
+    #if os(macOS)
+    func scheduleSave() {
+        pendingSave?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.pendingSave = nil
+                self?.save()
+            }
+        }
+        pendingSave = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
+    }
+
+    func flushPendingSave() {
+        guard pendingSave != nil else { return }
+        save()
+    }
+    #endif
+
     func save() {
+        #if os(macOS)
+        pendingSave?.cancel()
+        pendingSave = nil
+        #endif
         let kept = tabs.filter { !$0.isPrivate && !$0.isTemporaryPopup }
         defaults.set(kept.map {
             [
@@ -1248,6 +1275,9 @@ final class Session: NSObject {
         for tab in tabs { tab.clearNavigationActivation() }
         glance?.clearNavigationActivation()
         log("APP wird verlassen")
+        #if os(macOS)
+        flushPendingSave()
+        #endif
         current?.leaving(floating: floatsVideo)
     }
 

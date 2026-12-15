@@ -157,6 +157,12 @@ final class Blocker {
             [{"trigger":{"url-filter":"^https?://","load-type":["third-party"]},"action":{"type":"block-cookies"}}]
             """
         #if os(macOS)
+        if let data = try? Data(contentsOf: InstalledFilters.manifest),
+           let saved = try? JSONDecoder().decode(InstalledFilters.self, from: data) {
+            installed = saved
+        }
+        let folder = installed.engineFolder
+        async let engine = Task.detached(priority: .userInitiated) { try? PageRules.open(folder) }.value
         async let cookieLookup: WKContentRuleList? = { @MainActor [store] in
             if let existing = try? await store.contentRuleList(forIdentifier: "third-party-cookies-v1") { return existing }
             return try? await store.compileContentRuleList(forIdentifier: "third-party-cookies-v1", encodedContentRuleList: cookieRule)
@@ -177,14 +183,13 @@ final class Blocker {
         } else {
             report("FILTER: Drittanbieter-Cookie-Regel konnte nicht geladen werden")
         }
-        #endif
         if let data = try? Data(contentsOf: InstalledFilters.manifest),
            let saved = try? JSONDecoder().decode(InstalledFilters.self, from: data) {
             installed = saved
         }
-
         let folder = installed.engineFolder
         async let engine = Task.detached(priority: .utility) { try? PageRules.open(folder) }.value
+        #endif
         await withTaskGroup(of: (String, WKContentRuleList?).self) { group in
             for list in Self.lists {
                 let identifier = installed.lists[list.name].map { InstalledFilters.identifier(list.name, $0.slot) } ?? list.name
