@@ -61,6 +61,29 @@ typealias BrowserImage = NSImage
         let ranked = largeLibrary.macSuggestions(for: "gar", tabs: [])
         let duration = start.duration(to: .now)
         assert(ranked.first?.url == history.last?.url && ranked.count == 6)
+
+        // Filter prefixes (% tabs, * bookmarks, ^ history)
+        assert(library.macSuggestions(for: "% ga", tabs: [tab]).map(\.url) == [open])
+        assert(library.macSuggestions(for: "* ga", tabs: [tab]).map(\.url) == [profileBookmark])
+        assert(library.macSuggestions(for: "^ ga", tabs: [tab]).map(\.url) == [mostVisited, open])
+
+        // Adaptive Input History boosts chosen URL for that prefix and clears with history
+        let chosen = URL(string: "https://garden0.test/article")!
+        largeLibrary.recordInputChoice(prefix: "gar", url: chosen)
+        assert(largeLibrary.macSuggestions(for: "gar", tabs: []).first?.url == chosen)
+        assert(largeLibrary.clearHistory())
+        assert(largeLibrary.macSuggestions(for: "^ gar", tabs: []).isEmpty)
+
+        // Pure-Swift local calculator
+        assert(MacAddressCalculator.evaluate("2 + 3 * 4") == "14")
+        assert(MacAddressCalculator.evaluate("(2 + 3) * 4") == "20")
+        assert(MacAddressCalculator.evaluate("200 * 15%") == "30")
+        assert(MacAddressCalculator.evaluate("1,5 + 2,25") == "3,75")
+        assert(MacAddressCalculator.evaluate("2 ^ 8") == "256")
+        assert(MacAddressCalculator.evaluate("10 / 0") == nil)
+        assert(MacAddressCalculator.evaluate("12345") == nil)
+        assert(MacAddressCalculator.evaluate("127.0.0.1") == nil)
+
         print("Mac address ranking, tab deduplication and completion passed")
         print("Ranking 1,000 history entries took \(duration)")
     }

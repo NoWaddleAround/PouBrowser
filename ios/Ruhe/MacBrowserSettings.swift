@@ -120,6 +120,7 @@ struct MacBrowserSettings: View {
             Section(L("Darstellung", "Appearance")) {
                 Toggle(L("Tabs in der Seitenleiste", "Tabs in the sidebar"), isOn: $session.verticalTabs)
                 Toggle(L("Tab-Vorschauen beim Überfahren", "Preview tabs on hover"), isOn: Bindable(session.profile).showsTabPreviews)
+                Toggle(L("Angepinnte Tabs auf ihre Domain begrenzen", "Keep pinned tabs on their domain"), isOn: $session.pinsStayOnDomain)
                 Toggle(L("Symbolleiste automatisch ausblenden", "Automatically hide the toolbar"), isOn: $session.compact)
                 Toggle(L("Lesezeichenleiste anzeigen", "Show the bookmarks bar"), isOn: $session.showsBookmarksBar)
                 Toggle(L("Schnellzugriffe auf der Startseite anzeigen", "Show shortcuts on the start page"),

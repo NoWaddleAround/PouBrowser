@@ -147,6 +147,9 @@ struct ReaderView: View {
             }
         }
         .onDisappear { voice.stop() }
+        #if os(macOS)
+        .frame(minWidth: 680, minHeight: 560)
+        #endif
     }
 
     private var colours: String {

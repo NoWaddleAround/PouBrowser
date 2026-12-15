@@ -205,7 +205,8 @@ final class Passwords {
     private func add(_ credential: Credential) -> OSStatus {
         let item = match(credential).merging([
             kSecValueData as String: Data(credential.password.utf8),
-            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked
+            kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlocked,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
         ]) { $1 }
         return SecItemAdd(item as CFDictionary, nil)
     }
@@ -267,7 +268,27 @@ extension Browser {
     static let passwordScript = WKUserScript(source: """
         (() => {
             if (window.pouFill) return;
-            const visible = input => input.offsetParent !== null || input.getClientRects().length > 0;
+            const visible = input => {
+                if (input.offsetParent === null && input.getClientRects().length === 0) return false;
+                const style = getComputedStyle(input);
+                if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0) return false;
+                const rect = input.getBoundingClientRect();
+                return rect.width > 0 && rect.height > 0;
+            };
+            const safeForm = password => {
+                const form = password.form;
+                if (!form) return true;
+                if ((form.getAttribute('method') || '').trim().toUpperCase() === 'GET') return false;
+                const action = (form.getAttribute('action') || '').trim();
+                if (!action) return true;
+                try {
+                    const target = new URL(action, document.baseURI);
+                    if (location.protocol === 'https:' && target.protocol !== 'https:') return false;
+                    return target.origin === location.origin;
+                } catch (error) {
+                    return false;
+                }
+            };
             const fields = root => {
                 const scope = root && root.querySelectorAll ? root : document;
                 const password = [...scope.querySelectorAll('input[type=password]')].find(input => visible(input));
@@ -280,7 +301,7 @@ extension Browser {
             let last = '';
             const report = root => {
                 const found = fields(root);
-                if (!found || !found.password.value) return;
+                if (!found || !found.password.value || !safeForm(found.password)) return;
                 const user = found.user ? found.user.value.trim() : '';
                 if (user + '\\n' + found.password.value === last) return;
                 last = user + '\\n' + found.password.value;
@@ -304,7 +325,7 @@ extension Browser {
             };
             window.pouFill = (user, password) => {
                 const found = fields(document);
-                if (!found) return false;
+                if (!found || !safeForm(found.password)) return false;
                 if (found.user && user) set(found.user, user);
                 set(found.password, password);
                 return true;

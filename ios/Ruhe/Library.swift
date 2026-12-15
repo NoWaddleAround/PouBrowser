@@ -77,9 +77,17 @@ final class Library {
         let date: Date
     }
 
+    private struct InputChoice: Codable {
+        var useCount: Double
+        var lastDay: Int
+    }
+
     private let iconsFile: URL
+    private let inputHistoryFile: URL
     private var storedIcons: [String: StoredIcon] = [:]
     @ObservationIgnored private var decodedIcons: [String: BrowserImage] = [:]
+    @ObservationIgnored private var darkIconOrigins = Set<String>()
+    @ObservationIgnored private var inputChoices: [String: [String: InputChoice]] = [:]
     #else
     private var siteIcons: [String: BrowserImage] = [:]
     #endif
@@ -96,8 +104,12 @@ final class Library {
         historyFile = folder.appending(path: "history.json")
         #if os(macOS)
         iconsFile = folder.appending(path: "site-icons.json")
+        inputHistoryFile = folder.appending(path: "input-history.json")
         if let data = try? Data(contentsOf: iconsFile), data.count <= 8_000_000 {
             storedIcons = (try? JSONDecoder().decode([String: StoredIcon].self, from: data)) ?? [:]
+        }
+        if let data = try? Data(contentsOf: inputHistoryFile), data.count <= 1_000_000 {
+            inputChoices = (try? JSONDecoder().decode([String: [String: InputChoice]].self, from: data)) ?? [:]
         }
         #endif
         bookmarkCollection = Self.readBookmarks(bookmarksFile)
@@ -276,7 +288,14 @@ final class Library {
             guard let host = URL(string: origin)?.host?.lowercased() else { return true }
             return host == site || host.hasSuffix("." + site)
         }) else { return false }
-        return saveHistory(history.filter { !matches($0) }, removingShortcuts: matches)
+        let saved = saveHistory(history.filter { !matches($0) }, removingShortcuts: matches)
+        if saved {
+            pruneInputChoices { url in
+                let host = url.host()?.lowercased() ?? ""
+                return host == site || host.hasSuffix("." + site)
+            }
+        }
+        return saved
         #else
         history.removeAll(where: matches)
         quickLinks?.removeAll { $0.fromHistory && matches($0.entry) }
@@ -301,7 +320,9 @@ final class Library {
             guard removeIcons(where: { key, _ in key == origin }) else { return false }
         }
         let key = Self.key(entry.url)
-        return saveHistory(history.filter { $0 != entry }) { Self.key($0.url) == key }
+        let saved = saveHistory(history.filter { $0 != entry }) { Self.key($0.url) == key }
+        if saved { pruneInputChoices { Self.key($0) == key } }
+        return saved
         #else
         history.removeAll { $0 == entry }
         quickLinks?.removeAll { $0.fromHistory && Self.key($0.entry.url) == Self.key(entry.url) }
@@ -332,6 +353,9 @@ final class Library {
         guard deleteIconFile() else { return false }
         storedIcons = [:]
         decodedIcons = [:]
+        darkIconOrigins.removeAll()
+        inputChoices = [:]
+        try? FileManager.default.removeItem(at: inputHistoryFile)
         #endif
         do {
             try FileManager.default.removeItem(at: historyFile)
@@ -363,12 +387,109 @@ final class Library {
     }
 
     #if os(macOS)
-    func macSuggestions(for text: String, tabs: [Entry], limit: Int = 6) -> [Entry] {
-        let needle = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !needle.isEmpty else { return [] }
+    private static func currentDay() -> Int {
+        Int(Date.now.timeIntervalSince1970 / 86_400)
+    }
 
-        var matches: [(entry: Entry, relevance: Int)] = []
-        for entry in history + tabs + bookmarks {
+    func recordInputChoice(prefix raw: String, url: URL) {
+        let prefix = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard prefix.count >= 2, BrowserLink.webURL(url) != nil else { return }
+        let today = Self.currentDay()
+        let key = Self.key(url)
+        var bucket = inputChoices[prefix] ?? [:]
+        // Decay existing entries for this prefix and prune stale ones (< 0.1).
+        for (existingKey, choice) in bucket {
+            let elapsed = max(0, today - choice.lastDay)
+            let decayed = choice.useCount * pow(0.975, Double(elapsed))
+            if decayed < 0.1 {
+                bucket.removeValue(forKey: existingKey)
+            } else {
+                bucket[existingKey] = InputChoice(useCount: decayed, lastDay: today)
+            }
+        }
+        let previous = bucket[key]?.useCount ?? 0
+        bucket[key] = InputChoice(useCount: min(10, previous * 0.9 + 1), lastDay: today)
+        if bucket.count > 5 {
+            let kept = bucket.sorted { $0.value.useCount > $1.value.useCount }.prefix(5)
+            bucket = Dictionary(uniqueKeysWithValues: kept.map { ($0.key, $0.value) })
+        }
+        inputChoices[prefix] = bucket
+        if inputChoices.count > 200,
+           let oldest = inputChoices.min(by: {
+               ($0.value.values.map(\.lastDay).max() ?? 0) < ($1.value.values.map(\.lastDay).max() ?? 0)
+           })?.key {
+            inputChoices.removeValue(forKey: oldest)
+        }
+        _ = Self.write(inputChoices, to: inputHistoryFile)
+    }
+
+    private func adaptiveScore(for prefix: String, url: URL, today: Int) -> Double {
+        let key = Self.key(url)
+        var best = 0.0
+        if let exact = inputChoices[prefix]?[key] {
+            let decayed = exact.useCount * pow(0.975, Double(max(0, today - exact.lastDay)))
+            if decayed >= 0.1 { best = max(best, decayed * 2.0) }
+        }
+        for (storedPrefix, bucket) in inputChoices where storedPrefix != prefix && storedPrefix.hasPrefix(prefix) {
+            if let choice = bucket[key] {
+                let decayed = choice.useCount * pow(0.975, Double(max(0, today - choice.lastDay)))
+                if decayed >= 0.1 { best = max(best, decayed) }
+            }
+        }
+        return best
+    }
+
+    private func pruneInputChoices(where predicate: (URL) -> Bool) {
+        var changed = false
+        for (prefix, var bucket) in inputChoices {
+            for urlKey in Array(bucket.keys) {
+                if let url = URL(string: urlKey), predicate(url) {
+                    bucket.removeValue(forKey: urlKey)
+                    changed = true
+                }
+            }
+            if bucket.isEmpty { inputChoices.removeValue(forKey: prefix) } else { inputChoices[prefix] = bucket }
+        }
+        if changed { _ = Self.write(inputChoices, to: inputHistoryFile) }
+    }
+
+    func macSuggestions(for text: String, tabs: [Entry], limit: Int = 6) -> [Entry] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+
+        let pool: [Entry]
+        let rawQuery: String
+        if trimmed.hasPrefix("% ") {
+            pool = tabs
+            rawQuery = String(trimmed.dropFirst(2))
+        } else if trimmed.hasPrefix("* ") {
+            pool = bookmarks
+            rawQuery = String(trimmed.dropFirst(2))
+        } else if trimmed.hasPrefix("^ ") {
+            pool = history
+            rawQuery = String(trimmed.dropFirst(2))
+        } else {
+            pool = history + tabs + bookmarks
+            rawQuery = trimmed
+        }
+
+        let needle = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !needle.isEmpty else {
+            // Bare filter prefix ("% ", "* ", "^ ") shows the top entries from that pool.
+            if trimmed.count >= 2 && ["%", "*", "^"].contains(String(trimmed.prefix(1))) {
+                var seen = Set<URL>()
+                return Array(pool.filter { seen.insert($0.url).inserted }.prefix(limit))
+            }
+            return []
+        }
+
+        let now = Date.now
+        let today = Self.currentDay()
+        // Mozilla Frecency 30-day half-life: ln(2) / 30.
+        let lambda = 0.023104906018664844
+
+        var matches: [(entry: Entry, relevance: Int, adaptive: Double, frecency: Double)] = []
+        for entry in pool {
             let raw = entry.url.absoluteString
             let address = Self.macAddressText(raw.lowercased(), matching: needle)
             let title = entry.title.lowercased()
@@ -378,10 +499,16 @@ final class Library {
             else if title.hasPrefix(needle) { relevance = 2 }
             else if address.contains(needle) || title.contains(needle) { relevance = 1 }
             else { continue }
-            matches.append((entry, relevance))
+            let ageDays = max(0.0, now.timeIntervalSince(entry.date) / 86_400)
+            let frecency = Double(max(1, entry.visits)) * exp(-lambda * ageDays)
+            let adaptive = adaptiveScore(for: needle, url: entry.url, today: today)
+            matches.append((entry, relevance, adaptive, frecency))
         }
         let ranked = matches.sorted {
-            ($0.relevance, $0.entry.visits, $0.entry.date) > ($1.relevance, $1.entry.visits, $1.entry.date)
+            if $0.relevance != $1.relevance { return $0.relevance > $1.relevance }
+            if $0.adaptive != $1.adaptive { return $0.adaptive > $1.adaptive }
+            if $0.frecency != $1.frecency { return $0.frecency > $1.frecency }
+            return $0.entry.date > $1.entry.date
         }
         var seen = Set<URL>()
         return Array(ranked.map(\.entry).filter { seen.insert($0.url).inserted }.prefix(limit))
@@ -433,11 +560,44 @@ final class Library {
         if let cached = decodedIcons[origin] { return cached }
         guard let stored = storedIcons[origin], let image = NSImage(data: stored.png) else { return nil }
         decodedIcons[origin] = image
+        if Self.isDarkImage(image) { darkIconOrigins.insert(origin) } else { darkIconOrigins.remove(origin) }
         return image
         #else
         url.flatMap(Self.origin).flatMap { siteIcons[$0] }
         #endif
     }
+
+    #if os(macOS)
+    func isDarkIcon(for url: URL?) -> Bool {
+        guard let origin = url.flatMap(Self.origin) else { return false }
+        if decodedIcons[origin] == nil { _ = icon(for: url) }
+        return darkIconOrigins.contains(origin)
+    }
+
+    private static func isDarkImage(_ image: NSImage) -> Bool {
+        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+              cg.width > 0, cg.height > 0 else { return false }
+        let size = 16
+        var pixels = [UInt8](repeating: 0, count: size * size * 4)
+        guard let ctx = CGContext(
+            data: &pixels, width: size, height: size, bitsPerComponent: 8, bytesPerRow: size * 4,
+            space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return false }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: size, height: size))
+        var totalLum = 0.0
+        var count = 0
+        for i in stride(from: 0, to: pixels.count, by: 4) {
+            let a = Double(pixels[i + 3]) / 255.0
+            guard a > 0.5 else { continue }
+            let r = min(1.0, Double(pixels[i]) / 255.0 / a)
+            let g = min(1.0, Double(pixels[i + 1]) / 255.0 / a)
+            let b = min(1.0, Double(pixels[i + 2]) / 255.0 / a)
+            totalLum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+            count += 1
+        }
+        return count > 0 && (totalLum / Double(count)) < 0.22
+    }
+    #endif
 
     func setIcon(_ icon: BrowserImage, for url: URL) {
         guard let origin = Self.origin(url) else { return }
@@ -450,9 +610,12 @@ final class Library {
            let oldest = storedIcons.min(by: { $0.value.date < $1.value.date })?.key {
             storedIcons.removeValue(forKey: oldest)
             decodedIcons.removeValue(forKey: oldest)
+            darkIconOrigins.remove(oldest)
         }
         storedIcons[origin] = StoredIcon(png: png, date: .now)
-        decodedIcons[origin] = NSImage(data: png) ?? icon
+        let decoded = NSImage(data: png) ?? icon
+        decodedIcons[origin] = decoded
+        if Self.isDarkImage(decoded) { darkIconOrigins.insert(origin) } else { darkIconOrigins.remove(origin) }
         Self.write(storedIcons, to: iconsFile)
         #else
         if siteIcons.count >= 128 { siteIcons.removeAll(keepingCapacity: true) }
@@ -544,3 +707,151 @@ final class Library {
         }
     }
 }
+
+#if os(macOS)
+/// Pure-Swift local arithmetic evaluator for the macOS address bar (no NSExpression, no network).
+enum MacAddressCalculator {
+    static func evaluate(_ input: String) -> String? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 120 else { return nil }
+        let usesComma = trimmed.contains(",")
+        let normalized = trimmed
+            .replacingOccurrences(of: "×", with: "*")
+            .replacingOccurrences(of: "÷", with: "/")
+            .replacingOccurrences(of: ",", with: ".")
+        var parser = Parser(Array(normalized))
+        guard let (value, hasOperator) = parser.parseExpression(), hasOperator, parser.isAtEnd,
+              value.isFinite, abs(value) < 1e15 else { return nil }
+        return format(value, usesComma: usesComma)
+    }
+
+    private static func format(_ value: Double, usesComma: Bool) -> String {
+        let rounded = (value * 1_000_000).rounded() / 1_000_000
+        if rounded == rounded.rounded(.towardZero) && abs(rounded) < 1e12 {
+            return String(Int64(rounded))
+        }
+        var text = String(format: "%.6f", rounded)
+        while text.last == "0" { text.removeLast() }
+        if text.last == "." { text.removeLast() }
+        if usesComma || Locale.current.decimalSeparator == "," {
+            text = text.replacingOccurrences(of: ".", with: ",")
+        }
+        return text
+    }
+
+    private struct Parser {
+        let chars: [Character]
+        var index = 0
+        var hasOperator = false
+
+        init(_ chars: [Character]) { self.chars = chars }
+        var isAtEnd: Bool {
+            var i = index
+            while i < chars.count && chars[i].isWhitespace { i += 1 }
+            return i == chars.count
+        }
+
+        private mutating func skipSpaces() {
+            while index < chars.count && chars[index].isWhitespace { index += 1 }
+        }
+
+        private mutating func peek() -> Character? {
+            skipSpaces()
+            return index < chars.count ? chars[index] : nil
+        }
+
+        mutating func parseExpression() -> (Double, Bool)? {
+            guard let value = parseAdditive() else { return nil }
+            return (value, hasOperator)
+        }
+
+        private mutating func parseAdditive() -> Double? {
+            guard var left = parseMultiplicative() else { return nil }
+            while let ch = peek(), ch == "+" || ch == "-" {
+                index += 1
+                hasOperator = true
+                guard let right = parseMultiplicative() else { return nil }
+                left = ch == "+" ? left + right : left - right
+            }
+            return left
+        }
+
+        private mutating func parseMultiplicative() -> Double? {
+            guard var left = parsePower() else { return nil }
+            while let ch = peek(), ch == "*" || ch == "/" {
+                index += 1
+                hasOperator = true
+                guard let right = parsePower() else { return nil }
+                if ch == "/" {
+                    guard right != 0 else { return nil }
+                    left /= right
+                } else {
+                    left *= right
+                }
+            }
+            return left
+        }
+
+        private mutating func parsePower() -> Double? {
+            guard var base = parseUnary() else { return nil }
+            if peek() == "^" {
+                index += 1
+                hasOperator = true
+                guard let exponent = parsePower() else { return nil }
+                base = pow(base, exponent)
+            }
+            return base
+        }
+
+        private mutating func parseUnary() -> Double? {
+            if peek() == "-" {
+                index += 1
+                guard let value = parseUnary() else { return nil }
+                return -value
+            }
+            if peek() == "+" {
+                index += 1
+                return parseUnary()
+            }
+            return parsePostfix()
+        }
+
+        private mutating func parsePostfix() -> Double? {
+            guard var value = parsePrimary() else { return nil }
+            while peek() == "%" {
+                index += 1
+                hasOperator = true
+                value /= 100.0
+            }
+            return value
+        }
+
+        private mutating func parsePrimary() -> Double? {
+            if peek() == "(" {
+                index += 1
+                guard let inner = parseAdditive(), peek() == ")" else { return nil }
+                index += 1
+                return inner
+            }
+            skipSpaces()
+            let start = index
+            var sawDot = false
+            var sawDigit = false
+            while index < chars.count {
+                let c = chars[index]
+                if c.isNumber {
+                    sawDigit = true
+                    index += 1
+                } else if c == "." && !sawDot {
+                    sawDot = true
+                    index += 1
+                } else {
+                    break
+                }
+            }
+            guard sawDigit else { return nil }
+            return Double(String(chars[start..<index]))
+        }
+    }
+}
+#endif

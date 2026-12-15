@@ -314,7 +314,7 @@ extension Session {
 
     #if os(macOS)
     var windowName: String {
-        if let windowID, let index = profile.openWindows.firstIndex(where: { $0.windowID == windowID }) {
+        if let windowID, let index = windowNumber ?? profile.windowIndex(for: windowID) {
             return "\(profileName) · \(L("Fenster", "Window")) \(index + 1)"
         }
         return profileName

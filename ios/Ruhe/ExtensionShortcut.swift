@@ -93,7 +93,7 @@ struct ExtensionShortcut: Codable, Equatable {
 // Letter and digit shortcuts in the iPad browser menus also reserve their keys in extension settings.
 enum BrowserMenuShortcut: CaseIterable {
     case newTab, privateTab, reopenTab, openLocation, closeTab, savePage
-    case reload, forceReload, actualSize, printPage, find, findNext, findPrevious
+    case reload, forceReload, readerMode, actualSize, printPage, find, findNext, findPrevious
     case history, mobileDownloads, bookmarks, bookmarkTab, bookmarkAllTabs, searchTabs
     case developer, inspect, console, viewSource, openPreview
 
@@ -142,6 +142,7 @@ enum BrowserMenuShortcut: CaseIterable {
         case .savePage: KeyboardShortcut("s")
         case .reload: KeyboardShortcut("r")
         case .forceReload: KeyboardShortcut("r", modifiers: [.command, .shift])
+        case .readerMode: KeyboardShortcut("r", modifiers: [.command, .option])
         case .actualSize: KeyboardShortcut("0")
         case .printPage: KeyboardShortcut("p")
         case .find: KeyboardShortcut("f")

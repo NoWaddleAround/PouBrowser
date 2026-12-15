@@ -14,6 +14,9 @@ struct StartPage: View, Equatable {
     #endif
     @State private var input = ""
     @State private var editsShortcuts = false
+    #if os(macOS)
+    @Environment(\.colorScheme) private var colorScheme
+    #endif
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         #if os(macOS)
@@ -81,7 +84,12 @@ struct StartPage: View, Equatable {
                 }
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 80, maximum: 100), spacing: 12)], spacing: 20) {
                     ForEach(library.startPageShortcuts.map(\.entry), id: \.self) { entry in
-                        Button { open(entry.url) } label: { Tile(entry: entry, icon: library.icon(for: entry.url)) }
+                        #if os(macOS)
+                        let darkIcon = colorScheme == .dark && library.isDarkIcon(for: entry.url)
+                        #else
+                        let darkIcon = false
+                        #endif
+                        Button { open(entry.url) } label: { Tile(entry: entry, icon: library.icon(for: entry.url), darkIcon: darkIcon) }
                             .buttonStyle(.plain)
                             .contextMenu {
                                 Button(L("In neuem Tab öffnen", "Open in New Tab"), systemImage: "plus.square") { openInNewTab(entry.url) }
@@ -96,8 +104,26 @@ struct StartPage: View, Equatable {
             .frame(maxWidth: 640)
             .frame(maxWidth: .infinity)
         }
+        #if os(macOS)
+        if isPrivate {
+            VStack(spacing: 8) {
+                Text(L("Besuchte Seiten, Cookies und Suchanfragen werden nach dem Schließen verworfen.",
+                       "Visited pages, cookies, and searches are discarded when closed."))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                HStack(spacing: 8) {
+                    MacKeycap("⌘T")
+                    MacKeycap("⌘⇧N")
+                    MacKeycap("⌘W")
+                }
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 12)
+        }
+        #endif
         Label(status, systemImage: "shield.lefthalf.filled")
-            .font(.footnote)
+            .font(.footnote.monospacedDigit())
             .foregroundStyle(.secondary)
             .padding(.horizontal, 24)
             .padding(.bottom, 24)
@@ -106,18 +132,21 @@ struct StartPage: View, Equatable {
     private struct Tile: View {
         let entry: Library.Entry
         let icon: BrowserImage?
+        var darkIcon = false
 
         var body: some View {
             VStack(spacing: 8) {
                 Group {
                     if let icon {
                         Image(browserImage: icon).resizable().scaledToFit().frame(width: 28, height: 28)
+                            .padding(darkIcon ? 3 : 0)
+                            .background(darkIcon ? Color.white.opacity(0.12) : .clear, in: .rect(cornerRadius: 6))
                     } else {
                         Text(entry.site.prefix(1).uppercased()).font(.title2.weight(.semibold)).foregroundStyle(.white)
                     }
                 }
                 .frame(width: 56, height: 56)
-                .background(icon == nil ? Self.colour(for: entry.site) : Color.browserControlFill, in: .rect(cornerRadius: 14))
+                .background(icon == nil ? Self.colour(for: entry.site) : Color.browserControlFill, in: .rect(cornerRadius: 12))
                 Text(entry.title)
                     .font(.caption)
                     .lineLimit(2)
@@ -213,20 +242,50 @@ struct SuggestionList: View {
     let entries: [Library.Entry]
     let library: Library
     #if os(macOS)
+    @Environment(\.colorScheme) private var colorScheme
     var selected: URL?
     var openTabs: Set<URL> = []
+    var calculation: String? = nil
+    var copyCalculation: ((String) -> Void)? = nil
     #endif
     let open: (URL) -> Void
 
     var body: some View {
         VStack(spacing: 0) {
+            #if os(macOS)
+            if let calculation {
+                Button { copyCalculation?(calculation) } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "equal.square")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20)
+                            .accessibilityHidden(true)
+                        Text("= \(calculation)")
+                            .font(.body.weight(.medium).monospacedDigit())
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text(L("Kopieren", "Copy")).font(.caption).foregroundStyle(.secondary)
+                        MacKeycap("↩")
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 32)
+                    .background(selected == nil ? Color.accentColor.opacity(0.12) : .clear, in: .rect(cornerRadius: 8))
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                if !entries.isEmpty { Divider().padding(.horizontal, 8).padding(.vertical, 2) }
+            }
+            #endif
             ForEach(entries, id: \.self) { entry in
                 Button { open(entry.url) } label: {
                     HStack(spacing: 12) {
                         Group {
                             #if os(macOS)
                             if let icon = library.icon(for: entry.url) {
+                                let dark = colorScheme == .dark && library.isDarkIcon(for: entry.url)
                                 Image(browserImage: icon).resizable().scaledToFit().frame(width: 16, height: 16)
+                                    .padding(dark ? 1.5 : 0)
+                                    .background(dark ? Color.white.opacity(0.12) : .clear, in: .rect(cornerRadius: 4))
                             } else {
                                 Image(systemName: symbol(for: entry.url))
                             }
@@ -248,12 +307,16 @@ struct SuggestionList: View {
                         if openTabs.contains(entry.url) {
                             Text(L("Zu Tab wechseln", "Switch to Tab")).font(.caption).foregroundStyle(.secondary)
                         }
+                        if entry.url == selected {
+                            MacKeycap("↩")
+                        }
                         #endif
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: 32)
                     #if os(macOS)
-                    .background(entry.url == selected ? Color.accentColor.opacity(0.18) : .clear)
+                    .background(entry.url == selected ? Color.accentColor.opacity(0.18) : .clear, in: .rect(cornerRadius: 8))
                     #endif
                     .contentShape(.rect)
                 }
@@ -261,9 +324,12 @@ struct SuggestionList: View {
                 #if os(macOS)
                 .accessibilityValue(entry.url == selected ? L("Ausgewählt", "Selected") : "")
                 #endif
-                if entry != entries.last { Divider().padding(.leading, 46) }
+                if entry != entries.last { Divider().padding(.leading, 44) }
             }
         }
+        #if os(macOS)
+        .padding(4)
+        #endif
         .background(.regularMaterial, in: .rect(cornerRadius: 12))
         .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
         .frame(maxWidth: 640)
@@ -278,6 +344,26 @@ struct SuggestionList: View {
         return library.isBookmarked(url) ? "star.fill" : "clock"
     }
 }
+
+#if os(macOS)
+/// Subtle SF Mono keyboard-shortcut badge used sparingly as PouBrowser's visual signature.
+struct MacKeycap: View {
+    let label: String
+
+    init(_ label: String) { self.label = label }
+
+    var body: some View {
+        Text(label)
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(Color.primary.opacity(0.05), in: .rect(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+            .accessibilityHidden(true)
+    }
+}
+#endif
 
 /// Bookmarks and history, with a filter. Tap opens in the current tab; swipe or right-click removes.
 struct LibraryView: View {

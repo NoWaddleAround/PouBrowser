@@ -57,7 +57,11 @@ final class BrowserProfile {
     }
     #endif
     @ObservationIgnored private let windows = NSHashTable<Session>.weakObjects()
-    private var windowOrder = [UUID?]()
+    @ObservationIgnored private var windowOrder = [UUID?]()
+    #if os(macOS)
+    private(set) var windowListRevision = 0
+    @ObservationIgnored private var windowListUpdatePending = false
+    #endif
     @ObservationIgnored weak var focusedWindow: Session?
     private weak var activeWindow: Session?
     @ObservationIgnored lazy var extensions = Extensions(profile: self)
@@ -96,7 +100,37 @@ final class BrowserProfile {
         passwords.changed = { [weak sync = self.sync] scope in sync?.changed(.init(credentialScope: scope)) }
     }
 
-    var openWindows: [Session] { windowOrder.compactMap { id in windows.allObjects.first { $0.windowID == id } } }
+    var openWindows: [Session] {
+        let live = Dictionary(windows.allObjects.map { ($0.windowID, $0) }, uniquingKeysWith: { first, _ in first })
+        return windowOrder.compactMap { live[$0] }
+    }
+
+    func windowIndex(for windowID: UUID?) -> Int? {
+        windowOrder.firstIndex(of: windowID)
+    }
+
+    #if os(macOS)
+    func otherWindows(excluding current: Session) -> [Session] {
+        _ = windowListRevision
+        return openWindows.filter { $0 !== current }
+    }
+
+    private func scheduleWindowListSync() {
+        guard !windowListUpdatePending else { return }
+        windowListUpdatePending = true
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.windowListUpdatePending = false
+                let ordered = self.openWindows
+                for (index, session) in ordered.enumerated() {
+                    if session.windowNumber != index { session.windowNumber = index }
+                }
+                self.windowListRevision &+= 1
+            }
+        }
+    }
+    #endif
 
     func clearHistory(_ range: HistoryRange = .all) -> Bool {
         let cutoff = range.cutoff(at: .now)
@@ -116,17 +150,27 @@ final class BrowserProfile {
         if !windowOrder.contains(window.windowID) { windowOrder.append(window.windowID) }
         extensions.controller.didOpenWindow(window)
         focus(window)
+        #if os(macOS)
+        scheduleWindowListSync()
+        #endif
     }
 
     func focus(_ window: Session) {
         #if os(macOS)
         guard window.nativeWindow?.isKeyWindow == true,
               focusedWindow !== window || Self.main.activeWindow !== window else { return }
+        let previous = focusedWindow
         #endif
         focusedWindow = window
         Self.main.activeWindow = window
         sync.session = window
         extensions.controller.didFocusWindow(window)
+        #if os(macOS)
+        if previous !== window {
+            previous?.discardSpareWebView()
+            window.scheduleSpareWebView()
+        }
+        #endif
     }
 
     func close(_ window: Session) {
@@ -139,6 +183,9 @@ final class BrowserProfile {
             sync.session = focusedWindow
         }
         if Self.lastFocusedWindow === window { Self.main.activeWindow = focusedWindow }
+        #if os(macOS)
+        scheduleWindowListSync()
+        #endif
     }
 
     func attach(to controller: WKUserContentController) {

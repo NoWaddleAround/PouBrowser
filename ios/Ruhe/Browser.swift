@@ -48,6 +48,10 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     private(set) var previewImage: BrowserImage?
     /// True once the current web view has committed a document (used to fade out the wake snapshot cleanly).
     private(set) var hasCommittedPage = false
+    /// False when an HTTPS document loads insecure subresources (mixed content).
+    private(set) var hasOnlySecureContent = true
+    /// Keeps this tab awake past the normal awake limit and memory-pressure sleep (RAM-only).
+    var keepsAwake = false
     /// A video has played on this page, so the picture-in-picture button has something to act on.
     private(set) var hasVideo = false
     #if os(macOS)
@@ -75,6 +79,7 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         didSet {
             if !showsFindBar {
                 findMatch = nil
+                findMatchCount = nil
                 findRequest = nil
             }
         }
@@ -83,10 +88,12 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         didSet {
             guard findText != oldValue else { return }
             findMatch = nil
+            findMatchCount = nil
             if showsFindBar, !findText.isEmpty { find(.forward) }
         }
     }
     var findMatch: Bool?
+    var findMatchCount: Int?
     var findFocusRequest = 0
     @ObservationIgnored var findRequest: UUID?
     @ObservationIgnored private var scrollRestoreTask: Task<Void, Never>?
@@ -454,6 +461,7 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         url = nil
         committed = nil
         hasCommittedPage = false
+        hasOnlySecureContent = true
         isPlaying = false
         log("TAB schläft: \(label)")
     }
@@ -519,6 +527,11 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
                 }
             }
         } else if let url = deferred {
+            #if os(macOS)
+            if session.current === self, !isPrivate, !isTemporaryPopup, session.split.isEmpty, let view = webView {
+                session.attachRegularWebView?(view)
+            }
+            #endif
             open(url, cleaning: cleansDeferredURL)
             pendingScroll = position
         } else {
@@ -529,10 +542,10 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self, weak view = webView] in
                 guard let self, let view, self.webView === view, self.session.current === self,
                       self.navigationRevision == revision, self.address == nil, !view.isLoading else { return }
-                view.evaluateJavaScript("0")
+                view.evaluateJavaScript("0", in: nil, in: .defaultClient)
             }
             #else
-            webView.evaluateJavaScript("0")
+            webView.evaluateJavaScript("0", in: nil, in: .defaultClient)
             #endif
         }
     }
@@ -876,44 +889,98 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         return webView
     }
 
-    private func makeWebView(using given: WKWebViewConfiguration? = nil) {
-        var config = given ?? WKWebViewConfiguration()
-        controller = session.makeController(for: self)
+    #if os(macOS)
+    static func makeSpareWebView(in session: Session) -> (webView: WKWebView, controller: WKUserContentController, handler: WeakMessageHandler) {
+        let config = WKWebViewConfiguration()
+        let handler = WeakMessageHandler(nil)
+        let controller = session.makeController(handler: handler, isPrivate: false, isTemporaryPopup: false)
         session.pageScripts().forEach(controller.addUserScript)
         config.userContentController = controller
         config.preferences.javaScriptCanOpenWindowsAutomatically = false
-        // Sound needs a tap, as in Safari. Asking a tap for every video (`.all`) also keeps players from
-        // loading any video data, and one that waits for that data never shows its play button (kaa.to).
         config.mediaTypesRequiringUserActionForPlayback = Session.off("autoplay") ? [] : .audio
-        #if os(iOS)
-        config.allowsInlineMediaPlayback = true
-        #endif
-        // Private tabs get their own throwaway storage and no extensions, which could read along.
-        // A popup keeps its opener's configuration. A regular tab opts in to this profile's extensions.
-        if given == nil && !isPrivate {
-            config.webExtensionController = session.extensions.controller
-        }
-        #if os(iOS)
-        // Off means off: no player button, no automatic floating out of full screen.
-        config.allowsPictureInPictureMediaPlayback = session.floatsVideo
-        #endif
-        builtFloating = session.floatsVideo
-        // Without the Safari part many sites serve an "open in our app" page.
-        #if os(macOS)
-        // Players then fill the screen with their own controls and subtitles, as in Safari on the Mac.
+        config.webExtensionController = session.extensions.controller
         config.preferences.isElementFullscreenEnabled = true
-        // Mac Safari's tail, so sites serve their desktop pages.
         if !Session.off("noAgent") {
             let systemVersion = ProcessInfo.processInfo.operatingSystemVersion
             let browserVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
             config.applicationNameForUserAgent =
                 "Version/\(systemVersion.majorVersion).\(systemVersion.minorVersion) Safari/605.1.15 PouBrowser/\(browserVersion)"
         }
-        #else
-        if !Session.off("noAgent") { config.applicationNameForUserAgent = "Version/\(UIDevice.current.systemVersion) Mobile/15E148 Safari/604.1" }
-        #endif
+        config.websiteDataStore = session.profile.websiteDataStore
+        config.upgradeKnownHostsToHTTPS = true
+        config.preferences.isFraudulentWebsiteWarningEnabled = true
+        if #available(macOS 27, *), !Session.off("plain"), !Session.off("plainConfig"), !Session.off("plainPolicy") {
+            config.defaultWebpagePreferences.globalPrivacyControlEnabled = true
+        }
+        let view = ContextMenuWebView(frame: .zero, configuration: config)
+        view.allowsMagnification = true
+        return (view, controller, handler)
+    }
+    #endif
 
-        if given == nil && (Session.off("plain") || Session.off("plainConfig")) {   // diagnosis: a web view with nothing of ours but the log
+    private func makeWebView(using given: WKWebViewConfiguration? = nil) {
+        #if os(macOS)
+        let view: WKWebView
+        if given == nil, let spare = session.takeSpareWebView(for: self) {
+            view = spare.0
+            controller = spare.1
+            builtFloating = session.floatsVideo
+        } else {
+            var config = given ?? WKWebViewConfiguration()
+            controller = session.makeController(for: self)
+            session.pageScripts().forEach(controller.addUserScript)
+            config.userContentController = controller
+            config.preferences.javaScriptCanOpenWindowsAutomatically = false
+            // Sound needs a tap, as in Safari. Asking a tap for every video (`.all`) also keeps players from
+            // loading any video data, and one that waits for that data never shows its play button (kaa.to).
+            config.mediaTypesRequiringUserActionForPlayback = Session.off("autoplay") ? [] : .audio
+            // Private tabs get their own throwaway storage and no extensions, which could read along.
+            // A popup keeps its opener's configuration. A regular tab opts in to this profile's extensions.
+            if given == nil && !isPrivate {
+                config.webExtensionController = session.extensions.controller
+            }
+            builtFloating = session.floatsVideo
+            // Players then fill the screen with their own controls and subtitles, as in Safari on the Mac.
+            config.preferences.isElementFullscreenEnabled = true
+            // Mac Safari's tail, so sites serve their desktop pages.
+            if !Session.off("noAgent") {
+                let systemVersion = ProcessInfo.processInfo.operatingSystemVersion
+                let browserVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
+                config.applicationNameForUserAgent =
+                    "Version/\(systemVersion.majorVersion).\(systemVersion.minorVersion) Safari/605.1.15 PouBrowser/\(browserVersion)"
+            }
+            if given == nil && (Session.off("plain") || Session.off("plainConfig")) {   // diagnosis: a web view with nothing of ours but the log
+                config = WKWebViewConfiguration()
+                controller = session.makeController(for: self)
+                controller.removeAllContentRuleLists()
+                session.pageScripts().forEach(controller.addUserScript)
+                config.userContentController = controller
+            }
+            if given == nil { config.websiteDataStore = isPrivate ? session.privateDataStore() : session.profile.websiteDataStore }
+            config.upgradeKnownHostsToHTTPS = true
+            config.preferences.isFraudulentWebsiteWarningEnabled = true
+            if #available(macOS 27, *), !Session.off("plain"), !Session.off("plainConfig"), !Session.off("plainPolicy") {
+                config.defaultWebpagePreferences.globalPrivacyControlEnabled = true
+            }
+            let created = ContextMenuWebView(frame: .zero, configuration: config)
+            created.allowsMagnification = true
+            view = created
+        }
+        #else
+        var config = given ?? WKWebViewConfiguration()
+        controller = session.makeController(for: self)
+        session.pageScripts().forEach(controller.addUserScript)
+        config.userContentController = controller
+        config.preferences.javaScriptCanOpenWindowsAutomatically = false
+        config.mediaTypesRequiringUserActionForPlayback = Session.off("autoplay") ? [] : .audio
+        config.allowsInlineMediaPlayback = true
+        if given == nil && !isPrivate {
+            config.webExtensionController = session.extensions.controller
+        }
+        config.allowsPictureInPictureMediaPlayback = session.floatsVideo
+        builtFloating = session.floatsVideo
+        if !Session.off("noAgent") { config.applicationNameForUserAgent = "Version/\(UIDevice.current.systemVersion) Mobile/15E148 Safari/604.1" }
+        if given == nil && (Session.off("plain") || Session.off("plainConfig")) {
             config = WKWebViewConfiguration()
             controller = session.makeController(for: self)
             controller.removeAllContentRuleLists()
@@ -921,14 +988,8 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             config.userContentController = controller
         }
         if given == nil { config.websiteDataStore = isPrivate ? session.privateDataStore() : session.profile.websiteDataStore }
+        config.upgradeKnownHostsToHTTPS = true
         config.preferences.isFraudulentWebsiteWarningEnabled = true
-        #if os(macOS)
-        if #available(macOS 27, *), !Session.off("plain"), !Session.off("plainConfig"), !Session.off("plainPolicy") {
-            config.defaultWebpagePreferences.globalPrivacyControlEnabled = true
-        }
-        let view = ContextMenuWebView(frame: .zero, configuration: config)
-        view.allowsMagnification = true
-        #else
         let view = WKWebView(frame: .zero, configuration: config)
         #endif
         if session.isProfileHidden { view.setAllMediaPlaybackSuspended(true, completionHandler: nil) }
@@ -983,6 +1044,7 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             },
             watch(view, \.canGoBack) { $0.webCanGoBack = $1 },
             watch(view, \.canGoForward) { $0.canGoForward = $1 },
+            watch(view, \.hasOnlySecureContent) { $0.hasOnlySecureContent = $1 },
         ]
         #if os(iOS)
         observations.append(view.scrollView.observe(\.contentOffset) { [weak self] scroll, _ in
@@ -993,6 +1055,7 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         #endif
         committed = nil
         hasCommittedPage = false
+        hasOnlySecureContent = true
         protectionLog = BrowserProtectionLog()
         loading = false
         mediaFrame = nil
@@ -1090,7 +1153,8 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
                           let icon = await PageIcon.load(from: webView), webView.url == page,
                           self.webView === webView else { return }
                     #if os(macOS)
-                    guard self.session.library === library, library.historyDeletionGeneration == deletion else { return }
+                    guard self.session.library === library, library.historyDeletionGeneration == deletion,
+                          Self.site(page).map(self.session.blockedSites.contains) != true else { return }
                     #endif
                     self.session.library.setIcon(icon, for: page)
                 }
@@ -1142,8 +1206,12 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     ]
     /// WebKit's "allow, but never hand the link to an installed app" (allow + 2), the value Firefox and
     /// DuckDuckGo on iOS use too. Plain `.allow` lets a tapped link jump into the App Store or another app.
+    #if os(iOS)
     private static let allowInBrowser =
         WKNavigationActionPolicy(rawValue: WKNavigationActionPolicy.allow.rawValue + 2) ?? .allow
+    #else
+    private static let allowInBrowser: WKNavigationActionPolicy = .allow
+    #endif
 
     private static let typeNames: [WKNavigationType: String] = [
         .linkActivated: "Link", .formSubmitted: "Formular", .formResubmitted: "Formular erneut",
@@ -1403,6 +1471,14 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             return .cancel
         }
         if action.shouldPerformDownload { return .download }   // <a download>
+        #if os(macOS)
+        // Keep pinned tabs on their own domain when clicking an external link; redirects stay untouched.
+        if isPinned, session.pinsStayOnDomain, user, fromMainFrame, action.navigationType == .linkActivated,
+           let currentSite = Self.site(address), let nextSite = Self.site(url), currentSite != nextSite {
+            session.openInNewTab(url, inBackground: false, from: self)
+            return .cancel
+        }
+        #endif
         // Strip tracking parameters from the user's own GET link taps. Only after the guard: `open` marks
         // the new load as the user's, so a frame's or script's link must never get here.
         if user, fromMainFrame, action.navigationType == .linkActivated,
@@ -2524,6 +2600,7 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         #endif
         let body = message.body as? String ?? ""
         if message.name == "media" {
+            guard message.world == .defaultClient else { return }
             if body.hasPrefix("spielt") {
                 mediaFrame = message.frameInfo   // the frame whose video played last is the one to float
                 hasVideo = true
@@ -2531,10 +2608,11 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             } else if body.hasPrefix("pausiert") {
                 isPlaying = false
             }
-            log("VIDEO \(body)")
+            log("VIDEO \(body.prefix(500))")
         } else if message.name == "tap" {
-            log("TIPP \(body)")
+            log("TIPP \(body.prefix(300))")
         } else if message.name == "hover" {
+            guard message.world == .defaultClient else { return }
             hoverLink = body
         } else if message.name == "password" {
             passwordSubmitted(body, frame: message.frameInfo)
@@ -2546,11 +2624,12 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
             guard message.webView === webView else { return }
             devConsole.append(level: level, text: data["text"] ?? body)
         } else if message.name == "download" {
+            guard message.world == .defaultClient else { return }
             mediaPressed(body)
         } else if message.name == "privacy" {
             guard body.utf8.count <= 400_020 else { return }
             let (kind, text) = body.firstIndex(of: "\n").map { (body[..<$0], String(body[body.index(after: $0)...])) } ?? (body[...], "")
-            log("PRIVATSPHÄRE \(kind) \(kind == "clipboard" ? "" : text)")
+            log("PRIVATSPHÄRE \(kind) \(kind == "clipboard" ? "" : String(text.prefix(300)))")
             guard session.current === self else { return }
             if kind == "clipboard" {
                 guard message.frameInfo.isMainFrame, let copy = recentCopy,
@@ -2558,10 +2637,11 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
                 recentCopy = nil
                 show(L("Seite hat den kopierten Text verändert", "Page changed the copied text"), symbol: "doc.on.clipboard",
                      action: (L("Original kopieren", "Copy original"), { copyToClipboard(copy.text) }))
-            } else if kind == "cookies", let site = Self.site(committed), session.cookieSites.insert(site).inserted {
+            } else if kind == "cookies", message.frameInfo.isMainFrame, let site = Self.site(committed), session.cookieSites.insert(site).inserted {
                 show(L("Cookie-Banner abgelehnt", "Cookie banner rejected"), symbol: "checkmark.shield")
             }
         } else {
+            guard message.frameInfo.isMainFrame, body.utf8.count <= 2_048 else { return }
             log("BLOCKIERT window.open aus \(message.frameInfo.request.url?.absoluteString ?? "?"): \(body)")
             popupBlocked(URL(string: body))
         }

@@ -1,9 +1,9 @@
 import WebKit
 
 /// Breaks the strong reference `WKUserContentController.add(_:name:)` keeps on its message handler.
-private final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
+final class WeakMessageHandler: NSObject, WKScriptMessageHandler {
     weak var target: Browser?
-    init(_ target: Browser) { self.target = target }
+    init(_ target: Browser? = nil) { self.target = target }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
         MainActor.assumeIsolated {
@@ -23,8 +23,11 @@ final class Session: NSObject {
     private var windowSuffix: String { windowID.map { ".window." + $0.uuidString } ?? "" }
     private(set) var tabs = [Browser]()
     private(set) var current: Browser!
-    var hasVisibleRegularTab: Bool {
-        !isProfileHidden && current?.isPrivate == false && current?.isTemporaryPopup == false
+    private(set) var hasRegularTab = true
+    var hasVisibleRegularTab: Bool { hasRegularTab }
+    private func refreshRegularTabFlag() {
+        let next = !isProfileHidden && current?.isPrivate == false && current?.isTemporaryPopup == false
+        if hasRegularTab != next { hasRegularTab = next }
     }
     var closedTabs: [ClosedTab] {
         #if os(macOS)
@@ -44,8 +47,17 @@ final class Session: NSObject {
     private static let awake = 12   // a Mac has the memory
     var showsProfiles = false
     @ObservationIgnored weak var nativeWindow: NSWindow?
+    @ObservationIgnored var attachRegularWebView: ((WKWebView) -> Void)?
     @ObservationIgnored var tabTiming: (tab: ObjectIdentifier, event: String, start: TimeInterval)?
     @ObservationIgnored var suggestionTiming: TimeInterval?
+    @ObservationIgnored private var memoryPressureSource: DispatchSourceMemoryPressure?
+    @ObservationIgnored private var spareWebView: (webView: WKWebView, controller: WKUserContentController, handler: WeakMessageHandler)?
+    @ObservationIgnored private var spareTask: Task<Void, Never>?
+    var windowNumber: Int?
+    var readerRequests = 0
+    var pinsStayOnDomain: Bool {
+        didSet { defaults.set(pinsStayOnDomain, forKey: "pinsStayOnDomain") }
+    }
     var settingsPane: MacBrowserSettings.Pane = .general
     enum StartupMode: String { case previous, startPage, address }
     var startupMode: StartupMode {
@@ -85,6 +97,9 @@ final class Session: NSObject {
         didSet {
             defaults.set(darkPages, forKey: "darkPages")
             log("DUNKLE SEITEN \(darkPages ? "an" : "aus")")
+            #if os(macOS)
+            discardSpareWebView()
+            #endif
             for tab in tabs where tab !== current { tab.sleep() }
             current?.reload()
         }
@@ -97,6 +112,9 @@ final class Session: NSObject {
         didSet {
             defaults.set(rejectsCookies, forKey: "rejectsCookies")
             log("COOKIE-BANNER ABLEHNEN \(rejectsCookies ? "an" : "aus")")
+            #if os(macOS)
+            discardSpareWebView()
+            #endif
             current?.reload()
         }
     }
@@ -228,6 +246,7 @@ final class Session: NSObject {
             ?? (defaults.object(forKey: "restoresTabs") as? Bool == false ? .startPage : .previous)
         startupAddress = defaults.string(forKey: "startupAddress") ?? ""
         youtubeAutoplay = defaults.object(forKey: "youtubeAutoplay") as? Bool ?? true
+        pinsStayOnDomain = defaults.object(forKey: "pinsStayOnDomain") as? Bool ?? true
         #else
         closesInactiveTabs = defaults.integer(forKey: "closesInactiveTabs")
         #endif
@@ -253,6 +272,13 @@ final class Session: NSObject {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.memoryIsLow() }
         }
+        #else
+        let pressure = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        pressure.setEventHandler { [weak self] in
+            MainActor.assumeIsolated { self?.memoryIsLow() }
+        }
+        pressure.resume()
+        memoryPressureSource = pressure
         #endif
 
         #if os(macOS)
@@ -295,7 +321,16 @@ final class Session: NSObject {
         if tabs.isEmpty { tabs = [Browser(session: self)] }
         removeEmptyGroups()
         select(tabs[min(max(index, 0), tabs.count - 1)])
+        #if os(macOS)
+        scheduleSpareWebView()
+        #endif
     }
+
+    #if os(macOS)
+    deinit {
+        memoryPressureSource?.cancel()
+    }
+    #endif
 
     /// What a tab's pages get at document start. Popup sites keep the real `window.open`.
     func pageScripts(allowingPopups: Bool = false) -> [WKUserScript] {
@@ -364,7 +399,7 @@ final class Session: NSObject {
                 } catch (error) {}
             })();
             """
-        return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: false)
+        return WKUserScript(source: source, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .defaultClient)
     }()
 
     /// The scripts every page gets. The media script goes first: its listener must hear "hidden"
@@ -428,8 +463,11 @@ final class Session: NSObject {
 
     /// Each tab has its own controller, because the filter scripts differ from page to page.
     func makeController(for tab: Browser) -> WKUserContentController {
+        makeController(handler: WeakMessageHandler(tab), isPrivate: tab.isPrivate, isTemporaryPopup: tab.isTemporaryPopup)
+    }
+
+    func makeController(handler weakHandler: WeakMessageHandler, isPrivate: Bool, isTemporaryPopup: Bool) -> WKUserContentController {
         let controller = WKUserContentController()
-        let weakHandler = WeakMessageHandler(tab)
         controller.add(weakHandler, name: "popup")
         controller.add(weakHandler, name: "tap")
         controller.add(weakHandler, contentWorld: .defaultClient, name: "navigationActivation")
@@ -437,7 +475,7 @@ final class Session: NSObject {
         controller.add(weakHandler, contentWorld: .defaultClient, name: "download")
         controller.add(weakHandler, name: "devConsole")
         controller.add(weakHandler, name: "privacy")
-        if !tab.isPrivate, !tab.isTemporaryPopup { controller.add(weakHandler, contentWorld: .defaultClient, name: "password") }
+        if !isPrivate, !isTemporaryPopup { controller.add(weakHandler, contentWorld: .defaultClient, name: "password") }
         controller.add(weakHandler, contentWorld: .defaultClient, name: "hover")
         controller.add(weakHandler, contentWorld: ElementInspector.world, name: "inspectTarget")
         controller.add(weakHandler, contentWorld: ElementInspector.world, name: "clipboardOriginal")
@@ -446,8 +484,81 @@ final class Session: NSObject {
         controller.add(weakHandler, contentWorld: .defaultClient, name: "desktopPage")
         #endif
         profile.attach(to: controller)
+        #if os(macOS)
+        if !isPrivate, !isTemporaryPopup, !Self.off("plain"), !Self.off("plainConfig"), !Self.off("noLists") {
+            let rules = profile.trackingProtection.rules(isPrivate: false, isPopup: false, siteUnfiltered: false, permitsThirdPartyCookies: false)
+            blocker.setThirdPartyCookieProtection(on: controller, enabled: rules.cookies)
+            blocker.setThirdPartyScriptProtection(on: controller, enabled: rules.scripts)
+        }
+        #endif
         return controller
     }
+
+    #if os(macOS)
+    func scheduleSpareWebView(delay: Duration = .milliseconds(500)) {
+        spareTask?.cancel()
+        guard spareWebView == nil, !isProfileHidden, !Self.off("plain"), !Self.off("plainConfig"),
+              profile.focusedWindow === self || (profile.focusedWindow == nil && windowID == nil) else { return }
+        spareTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self, self.spareWebView == nil, !self.isProfileHidden,
+                  self.profile.focusedWindow === self || (self.profile.focusedWindow == nil && self.windowID == nil) else { return }
+            let prepared = Browser.makeSpareWebView(in: self)
+            self.spareWebView = prepared
+            prepared.webView.evaluateJavaScript("0", in: nil, in: .defaultClient)
+        }
+    }
+
+    func takeSpareWebView(for tab: Browser) -> (WKWebView, WKUserContentController)? {
+        guard !tab.isPrivate, !tab.isTemporaryPopup, !Self.off("plain"), !Self.off("plainConfig") else { return nil }
+        guard let prepared = spareWebView else {
+            scheduleSpareWebView(delay: .milliseconds(300))
+            return nil
+        }
+        spareWebView = nil
+        prepared.handler.target = tab
+        scheduleSpareWebView(delay: .milliseconds(300))
+        return (prepared.webView, prepared.controller)
+    }
+
+    func discardSpareWebView() {
+        spareTask?.cancel()
+        spareTask = nil
+        guard let prepared = spareWebView else { return }
+        spareWebView = nil
+        prepared.handler.target = nil
+        prepared.webView.removeFromSuperview()
+        prepared.controller.removeAllScriptMessageHandlers(from: ElementInspector.world)
+        prepared.controller.removeAllScriptMessageHandlers()
+        prepared.controller.removeAllUserScripts()
+        prepared.controller.removeAllContentRuleLists()
+    }
+
+    var duplicateTabs: [Browser] {
+        let wantsPrivate = current?.isPrivate == true
+        var seen = Set<URL>()
+        var duplicates = [Browser]()
+        // Prefer keeping the active tab first, then earlier tabs in order.
+        if let active = current, active.isPrivate == wantsPrivate, !active.isTemporaryPopup,
+           let url = BrowserLink.webURL(active.address) {
+            seen.insert(url)
+        }
+        for tab in tabs where tab !== current && tab.isPrivate == wantsPrivate && !tab.isTemporaryPopup {
+            guard let url = BrowserLink.webURL(tab.address) else { continue }
+            if !seen.insert(url).inserted, !tab.isPinned {
+                duplicates.append(tab)
+            }
+        }
+        return duplicates
+    }
+
+    @discardableResult
+    func closeDuplicateTabs() -> Int {
+        let targets = duplicateTabs
+        for tab in targets { close(tab) }
+        return targets.count
+    }
+    #endif
 
     func showSource() {
         let tab = current!
@@ -520,6 +631,7 @@ final class Session: NSObject {
         tab.activate()   // first, so the tab in front always has its web view
         let previous = current
         current = tab
+        refreshRegularTabFlag()
         if previous !== tab {
             previous?.clearNavigationActivation()
             #if os(macOS)
@@ -543,7 +655,7 @@ final class Session: NSObject {
         }
         recent.removeAll { $0 === tab }
         recent.insert(tab, at: 0)
-        for old in recent.dropFirst(Self.awake) where !old.isPlaying && !split.contains(where: { $0 === old }) { old.sleep() }
+        for old in recent.dropFirst(Self.awake) where !old.isPlaying && !old.keepsAwake && !split.contains(where: { $0 === old }) { old.sleep() }
         #if os(macOS)
         for old in recent.dropFirst(24) where old.hoverPreviewImage != nil { old.discardHoverPreview() }
         #endif
@@ -655,7 +767,10 @@ final class Session: NSObject {
 
     private func memoryIsLow() {
         log("SPEICHER knapp, verdeckte Tabs schlafen")
-        for tab in tabs where (tab !== current || isProfileHidden) && !tab.isPlaying &&
+        #if os(macOS)
+        discardSpareWebView()
+        #endif
+        for tab in tabs where (tab !== current || isProfileHidden) && !tab.isPlaying && !tab.keepsAwake &&
             tab.activeDownloads.isEmpty && !split.contains(where: { $0 === tab }) {
             tab.sleep()
         }
@@ -794,6 +909,10 @@ final class Session: NSObject {
 
     #if os(macOS)
     func closeWindow() {
+        memoryPressureSource?.cancel()
+        memoryPressureSource = nil
+        discardSpareWebView()
+        attachRegularWebView = nil
         profile.close(self)
         for tab in tabs { tab.retire() }
         closeGlance()
@@ -1269,6 +1388,9 @@ final class Session: NSObject {
     }
 
     private func resetWindow() {
+        #if os(macOS)
+        discardSpareWebView()
+        #endif
         logFlushTask?.cancel()
         logFlushTask = nil
         logLines = []

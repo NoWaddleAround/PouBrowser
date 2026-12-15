@@ -26,6 +26,8 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
     @ObservationIgnored private var packages = [String: URL]()
     @ObservationIgnored private var accessObservers = [String: WebExtensionAccessObserver]()
     private(set) var updatingExtension: String?
+    private(set) var runtimeErrorRevision = 0
+    @ObservationIgnored private var errorObserver: NSObjectProtocol?
     @ObservationIgnored private unowned let profile: BrowserProfile
     private var session: Session? { profile.focusedWindow ?? profile.openWindows.first }
 
@@ -46,6 +48,19 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
         shortcuts = (try? PropertyListDecoder().decode([String: [String: ExtensionShortcut]].self, from: saved)) ?? [:]
         super.init()
         controller.delegate = self
+        errorObserver = NotificationCenter.default.addObserver(
+            forName: WKWebExtensionContext.errorsDidUpdateNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, let context = note.object as? WKWebExtensionContext,
+                      self.installed.contains(where: { $0 === context }) else { return }
+                self.runtimeErrorRevision &+= 1
+            }
+        }
+    }
+
+    deinit {
+        if let errorObserver { NotificationCenter.default.removeObserver(errorObserver) }
     }
 
     /// Loads what was installed before. Tabs made earlier get the extensions too: they share the controller.
@@ -536,6 +551,7 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
                              optionalAccess: WebExtensionOptionalAccess) -> (WKWebExtensionContext, [String: ExtensionShortcut]) {
         let context = WKWebExtensionContext(for: webExtension)
         context.uniqueIdentifier = identifier
+        context.hasAccessToPrivateData = false
         var suggestions = [String: ExtensionShortcut]()
         for command in context.commands {
             if let suggestion = ExtensionShortcut(key: command.activationKey, modifiers: command.modifierFlags) {

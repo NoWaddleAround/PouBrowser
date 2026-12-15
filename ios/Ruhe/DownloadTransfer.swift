@@ -73,6 +73,7 @@ final class DownloadItem: Identifiable {
 final class DownloadList {
     private static let historyKey = "completedDownloads"
     private let defaults: UserDefaults?
+    var isPrivate: Bool { defaults == nil }
     let folder: URL
     #if os(macOS)
     private static let folderBookmarkKey = "downloadFolderBookmark"
@@ -199,7 +200,7 @@ final class DownloadList {
 
     func save(_ file: URL, for item: DownloadItem) throws -> URL {
         try withFolder(item.folderBookmark) { folder in
-            try DownloadTransfer.save(file, in: folder, id: item.id)
+            try DownloadTransfer.save(file, in: folder, id: item.id, isPrivate: isPrivate)
         }
     }
 
@@ -541,17 +542,17 @@ final class DownloadTransfer: NSObject, WKDownloadDelegate {
 
     enum SaveError: Error { case quarantine }
 
-    static func save(_ file: URL, in folder: URL, id: UUID? = nil) throws -> URL {
+    static func save(_ file: URL, in folder: URL, id: UUID? = nil, isPrivate: Bool = false) throws -> URL {
         try DownloadReceipt.publish(file, as: file.lastPathComponent, in: folder) { ready in
             if let id { try DownloadReceipt.identify(ready, as: id) }
             #if os(macOS)
-            try quarantine(ready)
+            try quarantine(ready, isPrivate: isPrivate)
             #endif
         }
     }
 
     #if os(macOS)
-    static func savePageExport(_ data: Data, to target: URL) throws {
+    static func savePageExport(_ data: Data, to target: URL, isPrivate: Bool = false) throws {
         let path = target.path(percentEncoded: false)
         var metadata = stat()
         let replacesFile = lstat(path, &metadata) == 0
@@ -566,7 +567,7 @@ final class DownloadTransfer: NSObject, WKDownloadDelegate {
         let ready = staging.appending(path: target.lastPathComponent, directoryHint: .notDirectory)
         try data.write(to: ready)
         try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: ready.path(percentEncoded: false))
-        try quarantine(ready)
+        try quarantine(ready, isPrivate: isPrivate)
 
         let source = ready.path(percentEncoded: false)
         let result: Int32
@@ -583,7 +584,15 @@ final class DownloadTransfer: NSObject, WKDownloadDelegate {
         guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
     }
 
-    private static func quarantine(_ file: URL) throws {
+    private static func quarantine(_ file: URL, isPrivate: Bool = false) throws {
+        let mark = "0081;\(String(Int(Date.now.timeIntervalSince1970), radix: 16));PouBrowser;"
+        let path = file.path(percentEncoded: false)
+        if isPrivate {
+            // Overwrite with a UUID-less marker so Gatekeeper stays active without a QuarantineEventsV2 URL entry.
+            let result = setxattr(path, "com.apple.quarantine", mark, mark.utf8.count, 0, XATTR_NOFOLLOW)
+            guard result == 0 else { throw SaveError.quarantine }
+            return
+        }
         // Keep the system's marker, including its sandbox flags.
         if isQuarantined(file) { return }
         var target = file
@@ -595,8 +604,6 @@ final class DownloadTransfer: NSObject, WKDownloadDelegate {
         ]
         if (try? target.setResourceValues(values)) != nil, isQuarantined(file) { return }
 
-        let mark = "0081;\(String(Int(Date.now.timeIntervalSince1970), radix: 16));PouBrowser;"
-        let path = file.path(percentEncoded: false)
         let result = setxattr(path, "com.apple.quarantine", mark, mark.utf8.count, 0, XATTR_CREATE | XATTR_NOFOLLOW)
         guard result == 0 || (errno == EEXIST && isQuarantined(file)) else { throw SaveError.quarantine }
     }

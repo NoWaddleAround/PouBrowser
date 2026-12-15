@@ -80,7 +80,13 @@ struct ContentView: View {
         let regular = regularPage
         let showStart = regular && browser.address == nil && !browser.hasCommittedPage
         let content = ZStack {
-            if !showStart { pages }
+            if !showStart || regular {
+                pages
+                    .opacity(showStart ? 0 : 1)
+                    .allowsHitTesting(!showStart)
+                    .accessibilityHidden(showStart)
+                    .transaction { $0.animation = nil }
+            }
             // Reuse the regular start page only within this window and profile.
             if regular {
                 startPage
@@ -98,28 +104,33 @@ struct ContentView: View {
         return content
             // Compact mode: a strip along the top edge brings the bars out over the page.
             .overlay(alignment: .top) {
-                if isMac, session.compact {
-                    if revealsBars || editing || session.showsDownloads {
-                        macBars
-                            .onGeometryChange(for: Double.self) { $0.size.height } action: { barsHeight = $0 }
-                            .onHover { inside in if !inside && !editing { revealsBars = false } }
-                            .transition(.move(edge: .top))
-                    } else {
-                        #if os(macOS)
-                        Color.clear.frame(height: 32).contentShape(.rect).onHover { if $0 { revealsBars = true } }
-                        #endif
+                Group {
+                    if isMac, session.compact {
+                        if revealsBars || editing || session.showsDownloads {
+                            macBars
+                                .onGeometryChange(for: Double.self) { $0.size.height } action: { barsHeight = $0 }
+                                .onHover { inside in if !inside && !editing { revealsBars = false } }
+                                .transition(.move(edge: .top))
+                        } else {
+                            #if os(macOS)
+                            Color.clear.frame(height: 32).contentShape(.rect).onHover { if $0 { revealsBars = true } }
+                            #endif
+                        }
                     }
                 }
+                .animation(.easeOut(duration: 0.2), value: revealsBars || editing)
             }
-            .animation(.easeOut(duration: 0.2), value: revealsBars || editing)
             // Under the Mac's address field, above the iPhone's.
             .overlay(alignment: suggestionsAlignment) {
                 let entries = suggestions
-                if !entries.isEmpty {
-                    #if os(macOS)
+                #if os(macOS)
+                let calc = editing ? MacAddressCalculator.evaluate(address) : nil
+                if !entries.isEmpty || calc != nil {
                     let list = SuggestionList(entries: entries, library: session.library,
                                               selected: selectedAddressSuggestion,
-                                              openTabs: Set(entries.map(\.url).filter { addressTab(for: $0) != nil })) { url in
+                                              openTabs: Set(entries.map(\.url).filter { addressTab(for: $0) != nil }),
+                                              calculation: calc,
+                                              copyCalculation: copyCalculation) { url in
                         openAddressSuggestion(url, inNewTab: false)
                     }
                     .padding(.top, session.compact ? barsHeight : 0)
@@ -133,14 +144,16 @@ struct ContentView: View {
                     } else {
                         list
                     }
-                    #else
+                }
+                #else
+                if !entries.isEmpty {
                     SuggestionList(entries: entries, library: session.library) { url in
                         editing = false
                         browser.open(url)
                     }
                     .padding(.top, isMac && session.compact ? barsHeight : 0)
-                    #endif
                 }
+                #endif
             }
             // Mac: where the link under the pointer goes, as in every desktop browser.
             .overlay(alignment: .bottomLeading) {
@@ -161,9 +174,11 @@ struct ContentView: View {
             .overlay { if let glance = session.glance { glanceCard(glance) } }
             // Floats over the page: a notice per blocked popup must not make the page jump.
             .overlay(alignment: .bottom) {
-                if let notice = browser.notice { noticeRow(notice) }
+                Group {
+                    if let notice = browser.notice { noticeRow(notice) }
+                }
+                .animation(.default, value: browser.notice)
             }
-            .animation(.default, value: browser.notice)
             // The empty stacks stay as the coloured strips behind the status bar and the home indicator.
             .safeAreaInset(edge: .top, spacing: 0) {
                 if isMac {
@@ -443,6 +458,17 @@ struct ContentView: View {
                 #endif
             }
             #if os(macOS)
+            .onChange(of: session.readerRequests) {
+                if browser.hasCommittedPage { showReader() }
+            }
+            .onChange(of: session.showsDownloads) { _, open in
+                if open {
+                    showsProtection = false
+                    siteConnection = nil
+                }
+            }
+            #endif
+            #if os(macOS)
             .onOpenURL { url in
                 session.openExternal(url)
             }
@@ -489,6 +515,8 @@ struct ContentView: View {
             #endif
             .task {
                 guard !session.isProfileHidden else { return }
+                await Task.yield()
+                guard !Task.isCancelled else { return }
                 session.profile.open(session)
                 await session.extensions.start()
             }
@@ -589,6 +617,10 @@ struct ContentView: View {
                 .onSubmit { tab.find(.forward) }
             if tab.findMatch == false {
                 Text(L("Nicht gefunden", "Not found")).foregroundStyle(.secondary)
+            } else if let count = tab.findMatchCount, count > 0 {
+                Text(count >= 999 ? L("999+ Treffer", "999+ matches") : L("\(count) Treffer", "\(count) matches"))
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
             }
             Button(L("Rückwärts suchen", "Find previous"), systemImage: "chevron.up") { tab.find(.backward) }
                 .labelStyle(.iconOnly)
@@ -644,7 +676,19 @@ struct ContentView: View {
         address = completion.display
     }
 
+    private func copyCalculation(_ result: String) {
+        copyToClipboard(result)
+        editing = false
+        showAddress()
+        focusPage()
+        browser.show(L("Ergebnis kopiert: \(result)", "Result copied: \(result)"), symbol: "doc.on.clipboard")
+    }
+
     private func openAddressSuggestion(_ url: URL, inNewTab: Bool) {
+        let query = addressCompletion?.display == address ? addressCompletion?.query ?? address : address
+        if !browser.isPrivate, !session.isProfileHidden {
+            session.library.recordInputChoice(prefix: query, url: url)
+        }
         let tab = inNewTab ? nil : addressTab(for: url)
         editing = false
         if let tab {
@@ -665,6 +709,8 @@ struct ContentView: View {
         } else if let completion = addressCompletion, completion.display == address,
                   suggestions.contains(where: { $0.url == completion.url }) {
             openAddressSuggestion(completion.url, inNewTab: inNewTab)
+        } else if !inNewTab, selectedAddressSuggestion == nil, let calc = MacAddressCalculator.evaluate(address) {
+            copyCalculation(calc)
         } else {
             let text = addressCompletion?.display == address ? addressCompletion?.query ?? address : address
             editing = false
@@ -825,10 +871,15 @@ struct ContentView: View {
     /// The tab in front with its start page or wake-up picture.
     private var page: some View {
         #if os(macOS)
-        let host = WebViewHost(webView: browser.webView, onShow: regularPage ? { view in
+        let regular = regularPage
+        let hideWeb = regular && browser.address == nil && !browser.hasCommittedPage
+        let host = WebViewHost(webView: browser.webView,
+                               isHidden: hideWeb,
+                               session: regular ? session : nil,
+                               onShow: regular ? { view in
             if let tab = session.current, tab.webView === view { applyPageFocus(to: tab) }
         } : nil)
-            .id(regularPage ? nil : ObjectIdentifier(browser.webView))
+            .id(regular ? nil : ObjectIdentifier(browser.webView))
             .onAppear { focusPage() }
             .allowsHitTesting(browser.pageFailure == nil)
             .accessibilityHidden(browser.pageFailure != nil)
@@ -953,8 +1004,13 @@ struct ContentView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
-            Button(L("Neu laden", "Reload")) { tab.reload() }
-                .buttonStyle(.borderedProminent)
+            Button { tab.reload() } label: {
+                HStack(spacing: 6) {
+                    Text(L("Neu laden", "Reload"))
+                    MacKeycap("⌘R")
+                }
+            }
+            .buttonStyle(.borderedProminent)
             if failure.reason == .certificate, let origin = WebsiteOrigin(failure.url),
                let details = tab.failedSiteConnectionDetails(origin) {
                 Button(L("Verbindungsdetails", "Connection Details")) { siteConnection = details }
@@ -1097,6 +1153,7 @@ struct ContentView: View {
             ControlGroup {
                 Button(L("Kleiner", "Smaller"), systemImage: "minus.magnifyingglass") { browser.changeZoom(by: -0.1) }
                 Button("\(Int((browser.zoom * 100).rounded())) %") { browser.changeZoom(by: nil) }
+                    .monospacedDigit()
                 Button(L("Größer", "Larger"), systemImage: "plus.magnifyingglass") { browser.changeZoom(by: 0.1) }
             }
         }
@@ -1519,6 +1576,9 @@ struct ContentView: View {
 
     private struct MacBookmarksBar: View, Equatable {
         let session: Session
+        #if os(macOS)
+        @Environment(\.colorScheme) private var colorScheme
+        #endif
 
         nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
             lhs.session === rhs.session
@@ -1538,7 +1598,14 @@ struct ContentView: View {
                                 Text(entry.title)
                             } icon: {
                                 if let icon = session.library.icon(for: entry.url) {
+                                    #if os(macOS)
+                                    let dark = colorScheme == .dark && session.library.isDarkIcon(for: entry.url)
                                     Image(browserImage: icon).resizable().scaledToFit().frame(width: 14, height: 14)
+                                        .padding(dark ? 1.5 : 0)
+                                        .background(dark ? Color.white.opacity(0.12) : .clear, in: .rect(cornerRadius: 4))
+                                    #else
+                                    Image(browserImage: icon).resizable().scaledToFit().frame(width: 14, height: 14)
+                                    #endif
                                 } else {
                                     Image(systemName: "globe")
                                 }
@@ -1678,7 +1745,7 @@ struct ContentView: View {
             }
             .padding(.horizontal, 6)
         }
-        .frame(width: 230)
+        .frame(width: 240)
         .background(Color.browserSecondaryBackground)
         .overlay(alignment: .trailing) { Divider() }
     }
@@ -1974,7 +2041,14 @@ struct ContentView: View {
                     .help(tooltip)
             } else {
             if !tab.isPrivate, let icon = session.library.icon(for: tab.address) {
+                #if os(macOS)
+                let dark = colorScheme == .dark && session.library.isDarkIcon(for: tab.address)
                 Image(browserImage: icon).resizable().scaledToFit().frame(width: 15, height: 15)
+                    .padding(dark ? 1.5 : 0)
+                    .background(dark ? Color.white.opacity(0.12) : .clear, in: .rect(cornerRadius: 4))
+                #else
+                Image(browserImage: icon).resizable().scaledToFit().frame(width: 15, height: 15)
+                #endif
             } else {
                 Image(systemName: tab.isPrivate ? "eye.slash" : tab.address == nil ? "shield.lefthalf.filled" : "globe")
                     .font(.caption)
@@ -2006,7 +2080,7 @@ struct ContentView: View {
         }
         .padding(.leading, small ? 0 : isMac ? 7 : 12)
         .padding(.trailing, small ? 0 : isMac ? 3 : 6)
-        .frame(width: vertical ? nil : small ? (isMac ? 36 : 40) : width, height: isMac ? 30 : 33)
+        .frame(width: vertical ? nil : small ? (isMac ? 36 : 40) : width, height: isMac ? (vertical ? 32 : 30) : 33)
         .frame(maxWidth: vertical ? .infinity : nil)
         .background(isCurrent ? Color.browserBackground : .clear, in: .rect(cornerRadius: 8))
         .overlay(alignment: .bottom) {
@@ -2073,7 +2147,7 @@ struct ContentView: View {
                 #endif
             }
             #if os(macOS)
-            let otherWindows = session.profile.openWindows.filter { $0 !== session }
+            let otherWindows = session.profile.otherWindows(excluding: session)
             if session.canMoveToWindow(tab), !otherWindows.isEmpty {
                 Menu(L("In anderes Fenster verschieben", "Move to Another Window"), systemImage: "macwindow.on.rectangle") {
                     ForEach(otherWindows, id: \.self) { window in
@@ -2105,6 +2179,10 @@ struct ContentView: View {
             Button(tab.isPinned ? L("Tab loslösen", "Unpin Tab") : L("Tab anpinnen", "Pin Tab"),
                    systemImage: tab.isPinned ? "pin.slash" : "pin") { session.setPinned(tab, !tab.isPinned) }
             .disabled(!session.canPin(tab))
+            #if os(macOS)
+            Button(tab.keepsAwake ? L("Tab wieder einschlafen lassen", "Allow Tab to Sleep") : L("Tab wach halten", "Keep Tab Awake"),
+                   systemImage: tab.keepsAwake ? "moon" : "bolt") { tab.keepsAwake.toggle() }
+            #endif
             if !isCurrent {
                 Button(L("In geteilter Ansicht öffnen", "Open in Split View"), systemImage: "rectangle.split.2x1") { session.showSplit(with: tab) }
             }
@@ -2174,10 +2252,16 @@ struct ContentView: View {
     private var addressField: some View {
         HStack(spacing: 6) {
             let origin = editing ? nil : WebsiteOrigin(browser.address)
-            let insecure = origin?.usesHTTPS == false
+            let insecure = origin?.usesHTTPS == false || (origin != nil && !browser.hasOnlySecureContent)
             let symbol = browser.isPrivate ? "eye.slash" : origin == nil ? "magnifyingglass" : insecure ? "lock.slash" : "globe"
             if origin != nil {
-                Button { siteConnection = browser.siteConnectionDetails() } label: {
+                Button {
+                    #if os(macOS)
+                    showsProtection = false
+                    session.showsDownloads = false
+                    #endif
+                    siteConnection = browser.siteConnectionDetails()
+                } label: {
                     Image(systemName: symbol)
                         .font(.subheadline)
                         .frame(width: isMac ? 24 : 44, height: isMac ? 30 : 44)
@@ -2195,6 +2279,14 @@ struct ContentView: View {
                     .frame(width: 20)
                     .accessibilityHidden(true)
             }
+            #if os(macOS)
+            if browser.isPrivate {
+                Text(L("Privat", "Private"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(Color.purple)
+                    .accessibilityHidden(true)
+            }
+            #endif
             Group {
                 #if os(macOS)
                 MacAddressField(session: session, tab: browser, request: session.addressRequests,
@@ -2228,6 +2320,19 @@ struct ContentView: View {
                     small(L("Eingabe leeren", "Clear text"), "xmark.circle.fill") { address = "" }
                 }
             } else if isMac {
+                #if os(macOS)
+                if browser.hasCommittedPage {
+                    Button(action: showReader) {
+                        Label(L("Lesemodus", "Reader Mode"), systemImage: "doc.plaintext")
+                            .labelStyle(.iconOnly)
+                            .frame(width: 28, height: 30)
+                            .contentShape(.rect)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help(L("Lesemodus (⌥⌘R)", "Reader Mode (⌥⌘R)"))
+                }
+                #endif
                 if browser.address != nil {
                     let marked = session.library.isBookmarked(browser.address)
                     Button(action: toggleBookmark) {
@@ -2246,7 +2351,13 @@ struct ContentView: View {
                 // Like the shield in desktop browsers: what the protection does on this site.
                 if browser.address != nil {
                     #if os(macOS)
-                    Button { showsProtection.toggle() } label: {
+                    Button {
+                        if !showsProtection {
+                            siteConnection = nil
+                            session.showsDownloads = false
+                        }
+                        showsProtection.toggle()
+                    } label: {
                         Label(L("Schutz auf dieser Seite", "Protection on this site"), systemImage: "shield.lefthalf.filled")
                             .labelStyle(.iconOnly)
                             .frame(width: 32, height: 30)
@@ -2263,7 +2374,7 @@ struct ContentView: View {
                             Toggle(L("Werbe- und Trackerschutz", "Ads and Tracker Protection"), isOn: Bindable(browser).filteringAllowed)
                                 .toggleStyle(.switch)
                                 .disabled(!browser.canChangeSiteFiltering)
-                            Text(protectionSummary).foregroundStyle(.secondary)
+                            Text(protectionSummary).font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                             Divider()
                             Menu(L("Website-Optionen", "Site Options")) { siteSettings }
                             Button(L("Website-Ausnahmen …", "Website Exceptions …")) {
@@ -2284,16 +2395,25 @@ struct ContentView: View {
             }
         }
         .padding(.leading, 12)
-        .frame(minHeight: isMac ? 30 : 44)
-        // Purple marks a private tab, as in other browsers.
-        .background(browser.isPrivate ? AnyShapeStyle(Color.purple.opacity(0.2)) : AnyShapeStyle(Color.browserControlFill),
-                    in: .rect(cornerRadius: isMac ? 9 : 12))
         #if os(macOS)
+        .padding(.trailing, 4)
+        #endif
+        .frame(minHeight: isMac ? 30 : 44)
+        #if os(macOS)
+        .background(Color.browserControlFill, in: .rect(cornerRadius: 8))
         .overlay {
-            RoundedRectangle(cornerRadius: 9)
-                .strokeBorder(editing ? Color.accentColor : Color.browserSeparator.opacity(0.5), lineWidth: editing ? 2 : 1)
+            RoundedRectangle(cornerRadius: 8)
+                .strokeBorder(
+                    browser.isPrivate ? Color.purple.opacity(editing ? 0.9 : 0.55)
+                        : (editing ? Color.accentColor : Color.browserSeparator.opacity(0.5)),
+                    lineWidth: editing ? 2 : 1
+                )
                 .allowsHitTesting(false)
         }
+        #else
+        // Purple marks a private tab, as in other browsers.
+        .background(browser.isPrivate ? AnyShapeStyle(Color.purple.opacity(0.2)) : AnyShapeStyle(Color.browserControlFill),
+                    in: .rect(cornerRadius: 12))
         #endif
         .popover(item: $siteConnection, arrowEdge: .bottom) { SiteConnectionView(connection: $0) }
     }
@@ -2533,18 +2653,22 @@ private struct MacAddressField: NSViewRepresentable {
 
 private struct WebViewHost: NSViewRepresentable {
     let webView: WKWebView
+    var isHidden = false
+    var session: Session? = nil
     var onShow: ((WKWebView) -> Void)? = nil
 
     func makeNSView(context: Context) -> Host { Host() }
 
     func updateNSView(_ host: Host, context: Context) {
         host.onShow = onShow
-        host.show(webView)
+        host.bind(session: session)
+        host.show(webView, hidden: isHidden)
     }
 
     static func dismantleNSView(_ host: Host, coordinator: ()) {
         host.onShow = nil
         host.page = nil
+        host.unbindSession()
         for view in host.subviews {
             view.isHidden = false
             view.removeFromSuperview()
@@ -2557,10 +2681,27 @@ private struct WebViewHost: NSViewRepresentable {
 
     final class Host: NSView {
         weak var page: WKWebView?
+        private weak var boundSession: Session?
         var onShow: ((WKWebView) -> Void)?
+        private var hidesAll = false
 
-        func show(_ webView: WKWebView) {
+        func bind(session: Session?) {
+            guard boundSession !== session else { return }
+            unbindSession()
+            boundSession = session
+            session?.attachRegularWebView = { [weak self] view in
+                self?.show(view, hidden: false)
+            }
+        }
+
+        func unbindSession() {
+            boundSession?.attachRegularWebView = nil
+            boundSession = nil
+        }
+
+        func show(_ webView: WKWebView, hidden: Bool = false) {
             page = webView
+            hidesAll = hidden
             attach()
         }
 
@@ -2570,7 +2711,15 @@ private struct WebViewHost: NSViewRepresentable {
         }
 
         private func attach() {
-            guard window != nil, let page else { return }
+            guard window != nil else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+            if hidesAll {
+                for view in subviews { view.isHidden = true }
+                return
+            }
+            guard let page else { return }
             for view in subviews where view !== page {
                 view.isHidden = true
             }

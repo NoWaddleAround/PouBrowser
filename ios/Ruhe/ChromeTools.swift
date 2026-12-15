@@ -219,11 +219,17 @@ struct DownloadsView: View {
             Group {
                 switch item.state {
                 case .starting: ProgressView().accessibilityLabel(L("Wird gestartet", "Starting"))
-                case .running: ProgressView(value: item.progress)
+                case .running:
+                    HStack(spacing: 8) {
+                        ProgressView(value: item.progress)
+                        Text("\(Int((item.progress * 100).rounded())) %")
+                            .monospacedDigit()
+                            .frame(minWidth: 34, alignment: .trailing)
+                    }
                 case .paused: Text(L("Pausiert", "Paused"))
                 case .assembling: Text(L("Dateiteile werden zusammengefügt", "Joining file parts"))
                 case .processing: Text(L("Ton wird verarbeitet", "Processing audio"))
-                case .done: Text(item.date.formatted(date: .abbreviated, time: .shortened))
+                case .done: Text(item.date.formatted(date: .abbreviated, time: .shortened)).monospacedDigit()
                 case .failed: Text(L("Fehlgeschlagen", "Failed")).foregroundStyle(.red)
                 case .unverified: Text(L("Quarantäne konnte nicht bestätigt werden", "Quarantine could not be verified")).foregroundStyle(.orange)
                 case .cancelled: Text(L("Abgebrochen", "Cancelled"))
@@ -282,7 +288,19 @@ struct TabSearchView: View {
             }
             .navigationTitle(L("Tabs suchen", "Search tabs"))
             .inlineNavigationTitle()
-            .toolbar { ToolbarItem(placement: .confirmationAction) { Button(L("Fertig", "Done")) { dismiss() } } }
+            .toolbar {
+                #if os(macOS)
+                let duplicates = session.duplicateTabs.count
+                if duplicates > 0 {
+                    ToolbarItem(placement: .automatic) {
+                        Button(L("\(duplicates) doppelte Tabs schließen", "Close \(duplicates) duplicate tabs")) {
+                            session.closeDuplicateTabs()
+                        }
+                    }
+                }
+                #endif
+                ToolbarItem(placement: .confirmationAction) { Button(L("Fertig", "Done")) { dismiss() } }
+            }
         }
     }
 

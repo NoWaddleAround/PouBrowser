@@ -75,7 +75,7 @@ extension Browser {
             defer { DownloadTransfer.clean(staged) }
             try await PagePDF.render(webView, title: name, to: staged)
             guard pageIsCurrent() else { return }
-            try DownloadTransfer.savePageExport(Data(contentsOf: staged, options: .mappedIfSafe), to: target)
+            try DownloadTransfer.savePageExport(Data(contentsOf: staged, options: .mappedIfSafe), to: target, isPrivate: isPrivate)
             show(L("Seite als PDF gespeichert", "Page saved as PDF"), symbol: "checkmark.circle.fill")
         } catch {
             show(L("PDF konnte nicht gespeichert werden", "Could not save the PDF"), symbol: "exclamationmark.triangle.fill")
@@ -110,7 +110,7 @@ extension Browser {
             }
             guard await panel.beginSheetModal(for: window) == .OK, let target = panel.url else { return }
             defer { target.stopAccessingSecurityScopedResource() }
-            try DownloadTransfer.savePageExport(data, to: target)
+            try DownloadTransfer.savePageExport(data, to: target, isPrivate: isPrivate)
             show(L("Seite gespeichert", "Page saved"), symbol: "checkmark.circle.fill")
             #else
             try savePageArchive(data, fileName: fileName)
@@ -138,6 +138,30 @@ extension Browser {
             guard let self, let webView, self.webView === webView, self.findText == query,
                   self.navigationRevision == revision, self.findRequest == request, self.showsFindBar else { return }
             self.findMatch = result.matchFound
+            if !result.matchFound {
+                self.findMatchCount = 0
+                return
+            }
+            Task { @MainActor [weak self, weak webView] in
+                guard let self, let webView, self.webView === webView, self.findText == query,
+                      self.navigationRevision == revision, self.showsFindBar else { return }
+                let script = """
+                    const text = (document.body?.innerText || '').toLowerCase();
+                    const needle = query.toLowerCase();
+                    if (!needle) return 0;
+                    let count = 0, pos = 0;
+                    while ((pos = text.indexOf(needle, pos)) !== -1) {
+                        count += 1;
+                        pos += needle.length;
+                        if (count >= 999) break;
+                    }
+                    return count;
+                    """
+                if let count = try? await webView.callAsyncJavaScript(script, arguments: ["query": query], contentWorld: .defaultClient) as? Int,
+                   self.findText == query, self.navigationRevision == revision, self.showsFindBar {
+                    self.findMatchCount = count
+                }
+            }
         }
         #else
         guard let finder = webView?.findInteraction else { return }

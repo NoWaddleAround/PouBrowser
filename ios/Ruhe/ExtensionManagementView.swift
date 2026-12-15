@@ -102,7 +102,18 @@ struct ExtensionManagementView: View {
                         if let version = context.webExtension.version { Text(version).foregroundStyle(.secondary) }
                     }
                     DisclosureGroup(L("Details", "Details")) {
+                        let _ = session.extensions.runtimeErrorRevision
                         if let description = context.webExtension.displayDescription { Text(description) }
+                        if !context.errors.isEmpty {
+                            VStack(alignment: .leading, spacing: 4) {
+                                ForEach(Array(context.errors.enumerated()), id: \.offset) { _, error in
+                                    Label(error.localizedDescription, systemImage: "exclamationmark.triangle")
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                }
+                            }
+                            .padding(.vertical, 4)
+                        }
                         if updating {
                             ProgressView(L("Update wird geprüft …", "Checking update …"))
                         } else {
