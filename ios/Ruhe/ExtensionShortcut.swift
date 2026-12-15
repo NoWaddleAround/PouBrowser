@@ -97,6 +97,41 @@ enum BrowserMenuShortcut: CaseIterable {
     case history, mobileDownloads, bookmarks, bookmarkTab, bookmarkAllTabs, searchTabs
     case developer, inspect, console, viewSource, openPreview
 
+    #if os(macOS)
+    enum TabCommand: Equatable {
+        case number(Int), adjacent(Int)
+    }
+
+    @MainActor static func tabCommand(for character: String?, modifiers: NSEvent.ModifierFlags = .command,
+                                      in menu: NSMenu?) -> TabCommand? {
+        guard let character, character.count == 1 else { return nil }
+        let flags = modifiers.intersection(ExtensionShortcut.modifiers)
+        // AppKit can encode Shift-Tab as a backtab on either side of the menu lookup.
+        let key = character == "\u{19}" && flags == [.control, .shift] ? "\t" : character
+        let items = menu?.item(withTitle: "Tab")?.submenu?.items
+        let item: NSMenuItem?
+        let command: TabCommand
+        if flags == .command, let number = Int(key), (1...9).contains(number) {
+            command = .number(number)
+            let title = key == "9" ? L("Letzter Tab", "Last Tab") : "Tab " + key
+            item = items?.first { $0.title == title && $0.keyEquivalent == key && $0.keyEquivalentModifierMask == .command }
+        } else {
+            let arrow = key == String(KeyEquivalent.leftArrow.character) || key == String(KeyEquivalent.rightArrow.character)
+            guard (arrow && flags == [.command, .option]) ||
+                    (key == "\t" && (flags == .control || flags == [.control, .shift])) else { return nil }
+            let previous = key == String(KeyEquivalent.leftArrow.character) || flags.contains(.shift)
+            command = .adjacent(previous ? -1 : 1)
+            item = items?.first {
+                var mask = $0.keyEquivalentModifierMask.intersection(ExtensionShortcut.modifiers)
+                if $0.keyEquivalent == "\u{19}" { mask.insert(.shift); return key == "\t" && mask == flags }
+                return $0.keyEquivalent == key && mask == flags
+            }
+        }
+        guard let item, item.isEnabled, !item.isHidden else { return nil }
+        return command
+    }
+    #endif
+
     var binding: KeyboardShortcut {
         switch self {
         case .newTab: KeyboardShortcut("t")

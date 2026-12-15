@@ -191,7 +191,7 @@ final class Session: NSObject {
     private(set) var passwordInteractionRevision = UUID()
 
     func endPasswordInteraction() {
-        passwordOffer = nil
+        if passwordOffer != nil { passwordOffer = nil }
         passwordInteractionRevision = UUID()
         current?.clearNavigationActivation()
     }
@@ -536,7 +536,7 @@ final class Session: NSObject {
             endPasswordInteraction()
         }
         tab.lastSelectedAt = .now
-        if !split.contains(where: { $0 === tab }) { split = [] }
+        if !split.isEmpty, !split.contains(where: { $0 === tab }) { split = [] }
         // Extensions do not see private tabs.
         if previous !== tab, !tab.isPrivate {
             extensions.controller.didActivateTab(tab, previousActiveTab: previous?.isPrivate == true ? nil : previous)

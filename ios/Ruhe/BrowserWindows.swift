@@ -140,7 +140,26 @@ struct BrowserWindowAnchor: NSViewRepresentable {
                 let handled = MainActor.assumeIsolated {
                     guard let session, let window = self?.window, event.window === window else { return false }
                     if self?.handleTextKey?(event) == true { return true }
-                    return session.extensions.performShortcut(event, in: session)
+                    if session.extensions.performShortcut(event, in: session) { return true }
+                    // Use the key window’s session. The menu target can still point at a closed window.
+                    guard !event.isARepeat, !event.modifierFlags.isDisjoint(with: [.command, .control]),
+                          window.isKeyWindow, NSApp.isActive, NSApp.modalWindow == nil, window.attachedSheet == nil,
+                          session.profile.focusedWindow === session, !session.isProfileHidden, session.glance == nil,
+                          let tab = session.current, !tab.isTemporaryPopup, let view = tab.webView, view.window === window,
+                          let responder = window.firstResponder as? NSView, responder === view || responder.isDescendant(of: view),
+                          let command = BrowserMenuShortcut.tabCommand(for: event.charactersIgnoringModifiers,
+                                                                       modifiers: event.modifierFlags, in: NSApp.mainMenu),
+                          UserDefaults.standard.dictionary(forKey: "NSUserKeyEquivalents")?.isEmpty != false
+                    else { return false }
+                    switch command {
+                    case .number(let number):
+                        let index = number == 9 ? session.tabs.count - 1 : number - 1
+                        guard session.tabs.indices.contains(index) else { return false }
+                        session.select(session.tabs[index])
+                    case .adjacent(let offset):
+                        session.selectAdjacentTab(by: offset)
+                    }
+                    return true
                 }
                 return handled ? nil : event
             }

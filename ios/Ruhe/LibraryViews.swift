@@ -2,15 +2,26 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// An empty tab: favourites (bookmarks, or the most visited pages) as tiles.
-struct StartPage: View {
+struct StartPage: View, Equatable {
     let library: Library
     let status: String
     let isPrivate: Bool
     let open: (URL) -> Void
     let search: (String) -> Void
     let openInNewTab: (URL) -> Void
+    #if os(macOS)
+    var activeTabID: UUID?
+    #endif
     @State private var input = ""
     @State private var editsShortcuts = false
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        #if os(macOS)
+        lhs.library === rhs.library && lhs.status == rhs.status && lhs.isPrivate == rhs.isPrivate && lhs.activeTabID == rhs.activeTabID
+        #else
+        lhs.library === rhs.library && lhs.status == rhs.status && lhs.isPrivate == rhs.isPrivate
+        #endif
+    }
 
     var body: some View {
         ScrollView {
@@ -21,6 +32,12 @@ struct StartPage: View {
             #endif
         }
         .background(Color.browserBackground)
+        #if os(macOS)
+        .onChange(of: activeTabID) {
+            input = ""
+            editsShortcuts = false
+        }
+        #endif
         .sheet(isPresented: $editsShortcuts) { StartPageShortcuts(library: library) }
         .onChange(of: library.showsStartPageShortcuts) { _, isVisible in
             if !isVisible { editsShortcuts = false }

@@ -60,6 +60,8 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     @ObservationIgnored private var reconnectAttempt: URL?
     private var hoverPreviewAddress: URL?
     private(set) var hoverPreviewImage: BrowserImage?
+    @ObservationIgnored private var hoverPreviewRevision: UUID?
+    @ObservationIgnored private var hoverPreviewScrollY = 0.0
     var hoverPreview: BrowserImage? {
         guard !isPrivate, !isTemporaryPopup, !isLoading, let address, address == hoverPreviewAddress else { return nil }
         return hoverPreviewImage
@@ -410,6 +412,7 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
     func retire() {
         #if os(macOS)
         dismissMacContextMenu()
+        webView?.removeFromSuperview()
         macNavigation = nil
         macRequest = nil
         nextMacRequest = nil
@@ -623,6 +626,9 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
               hasCommittedPage, !loading, !webView.isLoading, !isLoading, let page = BrowserLink.webURL(webView.url),
               page == address else { return }
         let revision = navigationRevision
+        guard hoverPreviewImage == nil || hoverPreviewAddress != page || hoverPreviewRevision != revision ||
+              abs(scrollY - hoverPreviewScrollY) >= 20 else { return }
+        let capturedScrollY = scrollY
         let ownerID = ObjectIdentifier(owner)
         #endif
         let request = UUID()
@@ -641,6 +647,8 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
                   self.address == page, webView.url == page, let image else { return }
             self.hoverPreviewImage = image
             self.hoverPreviewAddress = page
+            self.hoverPreviewRevision = revision
+            self.hoverPreviewScrollY = capturedScrollY
             #else
             if let image, let data = image.jpegData(compressionQuality: 0.7) {
                 self.preview = data
@@ -664,6 +672,8 @@ final class Browser: NSObject, WKNavigationDelegate, WKUIDelegate {
         previewRequest = nil
         hoverPreviewAddress = nil
         hoverPreviewImage = nil
+        hoverPreviewRevision = nil
+        hoverPreviewScrollY = 0
     }
     #endif
 
