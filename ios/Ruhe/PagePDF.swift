@@ -1,9 +1,11 @@
 #if os(macOS)
 import AppKit
+#endif
 import WebKit
 
 enum PagePDF {
     @MainActor static func render(_ view: WKWebView, title: String, to destination: URL) async throws {
+        #if os(macOS)
         guard let window = view.window, let info = NSPrintInfo.shared.copy() as? NSPrintInfo else {
             throw CocoaError(.fileWriteUnknown)
         }
@@ -24,8 +26,13 @@ enum PagePDF {
         guard success, FileManager.default.fileExists(atPath: destination.path) else {
             throw CocoaError(.fileWriteUnknown)
         }
+        #else
+        let data = try await view.pdf(configuration: WKPDFConfiguration())
+        try data.write(to: destination, options: .atomic)
+        #endif
     }
 
+    #if os(macOS)
     private final class PrintCompletion: NSObject {
         let continuation: CheckedContinuation<Bool, Never>
 
@@ -35,5 +42,5 @@ enum PagePDF {
             Unmanaged<PrintCompletion>.fromOpaque(context).takeRetainedValue().continuation.resume(returning: success)
         }
     }
+    #endif
 }
-#endif

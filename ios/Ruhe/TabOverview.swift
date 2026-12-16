@@ -7,6 +7,7 @@ struct TabOverview: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.dynamicTypeSize) private var textSize
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var search = ""
     @State private var privateMode: Bool
     @State private var groupFilter: UUID?
@@ -14,6 +15,7 @@ struct TabOverview: View {
     @State private var selected = Set<Browser>()
     @State private var groupName = ""
     @State private var editingGroup: GroupEdit?
+    @State private var showsTabShares = false
 
     private enum GroupEdit {
         case create([Browser])
@@ -70,19 +72,14 @@ struct TabOverview: View {
                                 }
                             }
                             .overlay(alignment: .topLeading) {
-                                if !isSelecting, session.canPin(tab) || previous != nil || next != nil {
+                                if !isSelecting {
                                     Menu {
-                                        orderActions(for: tab, previous: previous, next: next)
-                                        if session.canGroup(tab) {
-                                            Menu(L("Tabgruppe", "Tab Group"), systemImage: "square.stack") {
-                                                groupActions(for: [tab])
-                                            }
-                                        }
+                                        tabCardMenuItems(for: tab, previous: previous, next: next)
                                     } label: {
                                         Image(systemName: "ellipsis").font(.caption.weight(.semibold))
                                             .foregroundStyle(.primary)
                                             .frame(width: 28, height: 28)
-                                            .background(.regularMaterial, in: .circle)
+                                            .background(reduceTransparency ? AnyShapeStyle(Color(uiColor: .secondarySystemGroupedBackground)) : AnyShapeStyle(.regularMaterial), in: .circle)
                                             .frame(width: 44, height: 44)
                                             .contentShape(.rect)
                                     }
@@ -95,20 +92,7 @@ struct TabOverview: View {
                                         selected = [tab]
                                         isSelecting = true
                                     }
-                                    if let address = BrowserLink.webURL(tab.address) {
-                                        Button(L("Tab duplizieren", "Duplicate Tab"), systemImage: "plus.square.on.square") {
-                                            session.openInNewTab(address, inBackground: true, from: tab)
-                                        }
-                                        Button(L("Adresse kopieren", "Copy Address"), systemImage: "link") {
-                                            copyToClipboard(address.absoluteString)
-                                        }
-                                    }
-                                    orderActions(for: tab, previous: previous, next: next)
-                                    if session.canGroup(tab) {
-                                        Menu(L("Tabgruppe", "Tab Group"), systemImage: "square.stack") {
-                                            groupActions(for: [tab])
-                                        }
-                                    }
+                                    tabCardMenuItems(for: tab, previous: previous, next: next)
                                     Button(L("Tab schließen", "Close Tab"), systemImage: "xmark", role: .destructive) {
                                         session.close(tab)
                                     }
@@ -134,7 +118,7 @@ struct TabOverview: View {
                         if !privateMode, !session.tabGroups.isEmpty { groupPicker }
                     }
                     .padding(12)
-                    .background(.bar)
+                    .background(reduceTransparency ? AnyShapeStyle(Color(uiColor: .secondarySystemBackground)) : AnyShapeStyle(.bar))
                 }
                 .onChange(of: privateMode) { endSelection() }
                 .onChange(of: groupFilter) { endSelection() }
@@ -143,17 +127,34 @@ struct TabOverview: View {
                     if let groupFilter, !ids.contains(groupFilter) { self.groupFilter = nil }
                 }
                 .toolbar {
-                    if !privateMode, !isSelecting, !session.closedTabs.isEmpty {
+                    if !isSelecting {
+                        let duplicates = session.duplicateTabs.count
                         ToolbarItem(placement: .cancellationAction) {
                             Menu {
-                                ForEach(session.closedTabs.reversed()) { entry in
-                                    Button(entry.label) {
-                                        if session.reopenClosedTab(id: entry.id) { dismiss() }
+                                if !privateMode, !session.closedTabs.isEmpty {
+                                    Menu(L("Kürzlich geschlossen", "Recently Closed"), systemImage: "arrow.uturn.backward") {
+                                        ForEach(session.closedTabs.reversed()) { entry in
+                                            Button(entry.label) {
+                                                if session.reopenClosedTab(id: entry.id) { dismiss() }
+                                            }
+                                        }
+                                    }
+                                }
+                                if duplicates > 0 {
+                                    Button(L("\(duplicates) doppelte Tabs schließen", "Close \(duplicates) Duplicate Tabs"),
+                                           systemImage: "square.on.square.dashed") {
+                                        session.closeDuplicateTabs()
+                                    }
+                                }
+                                if !privateMode, session.canShareTabs {
+                                    Button(L("Tab-Freigaben …", "Tab Shares …"), systemImage: "square.and.arrow.up.on.square") {
+                                        showsTabShares = true
                                     }
                                 }
                             } label: {
-                                Label(L("Kürzlich geschlossen", "Recently Closed"), systemImage: "arrow.uturn.backward")
+                                Label(L("Weitere Tabaktionen", "More Tab Actions"), systemImage: "ellipsis.circle")
                             }
+                            .disabled((privateMode || session.closedTabs.isEmpty) && duplicates == 0 && (privateMode || !session.canShareTabs))
                         }
                     }
                     ToolbarItem(placement: .confirmationAction) {
@@ -167,7 +168,7 @@ struct TabOverview: View {
                     }
                 }
                 .safeAreaInset(edge: .bottom, spacing: 0) {
-                    VStack(spacing: 8) {
+                    HStack(spacing: 12) {
                         if isSelecting {
                             let selection = session.tabs.filter(selected.contains)
                             let groupable = selection.filter(session.canGroup)
@@ -177,6 +178,8 @@ struct TabOverview: View {
                                 } label: {
                                     Label(L("Tabgruppe", "Tab Group"), systemImage: "square.stack")
                                 }
+                                .buttonStyle(.bordered)
+                                .buttonBorderShape(.capsule)
                             }
                             Button(role: .destructive) {
                                 for tab in selection { session.close(tab) }
@@ -184,6 +187,8 @@ struct TabOverview: View {
                             } label: {
                                 Label(L("\(selection.count) Tabs schließen", "Close \(selection.count) Tabs"), systemImage: "xmark")
                             }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
                             .disabled(selection.isEmpty)
                         } else {
                             Button {
@@ -192,16 +197,17 @@ struct TabOverview: View {
                             } label: {
                                 Label(privateMode ? L("Neuer privater Tab", "New private tab") : L("Neuer Tab", "New tab"), systemImage: "plus")
                             }
+                            .buttonStyle(.borderedProminent)
+                            .buttonBorderShape(.capsule)
                         }
                     }
                     .font(.body.weight(.semibold))
                     .controlSize(.large)
-                    .buttonStyle(.borderedProminent)
-                    .buttonBorderShape(.capsule)
                     .frame(maxWidth: .infinity)
-                    .padding(10)
-                    .background(.bar)
+                    .padding(12)
+                    .background(reduceTransparency ? AnyShapeStyle(Color(uiColor: .secondarySystemBackground)) : AnyShapeStyle(.bar))
                 }
+                .sheet(isPresented: $showsTabShares) { MacTabShares(session: session) }
                 .overlay {
                     if visible.isEmpty, !search.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         ContentUnavailableView.search(text: search)
@@ -223,6 +229,49 @@ struct TabOverview: View {
 
     private var column: GridItem {
         GridItem(textSize.isAccessibilitySize ? .flexible() : .adaptive(minimum: 144, maximum: 270), spacing: 14)
+    }
+
+    @ViewBuilder private func tabCardMenuItems(for tab: Browser, previous: Browser?, next: Browser?) -> some View {
+        if tab.address != nil {
+            Button(L("Neu laden", "Reload"), systemImage: "arrow.clockwise") { tab.reload() }
+        }
+        if let address = BrowserLink.webURL(tab.address) {
+            Button(L("Tab duplizieren", "Duplicate Tab"), systemImage: "plus.square.on.square") {
+                session.openInNewTab(address, inBackground: true, from: tab)
+            }
+            if let clean = BrowserLink.cleanPageLink(address) {
+                Button(L("Bereinigten Link kopieren", "Copy Clean Link"), systemImage: "link") {
+                    _ = copyLocalLinkToClipboard(clean)
+                }
+            }
+        }
+        Button(tab.isMuted ? L("Ton einschalten", "Unmute Tab") : L("Stummschalten", "Mute Tab"),
+               systemImage: tab.isMuted ? "speaker.wave.2" : "speaker.slash") {
+            tab.setMuted(!tab.isMuted)
+        }
+        Button(tab.keepsAwake ? L("Tab wieder einschlafen lassen", "Allow Tab to Sleep") : L("Tab wach halten", "Keep Tab Awake"),
+               systemImage: tab.keepsAwake ? "bolt.slash" : "bolt") {
+            tab.keepsAwake.toggle()
+        }
+        if session.allowsSplitView, tab !== session.current, !tab.isPrivate, !tab.isTemporaryPopup {
+            Button(L("In geteilter Ansicht öffnen", "Open in Split View"), systemImage: "rectangle.split.2x1") {
+                session.showSplit(with: tab)
+                dismiss()
+            }
+        }
+        orderActions(for: tab, previous: previous, next: next)
+        if session.canGroup(tab) {
+            Menu(L("Tabgruppe", "Tab Group"), systemImage: "square.stack") {
+                groupActions(for: [tab])
+            }
+        }
+        let others = session.tabs.filter { $0 !== tab && $0.isPrivate == tab.isPrivate && !$0.isPinned }
+        if !others.isEmpty {
+            Divider()
+            Button(L("Andere Tabs schließen", "Close Other Tabs"), systemImage: "xmark.square", role: .destructive) {
+                others.forEach { session.close($0) }
+            }
+        }
     }
 
     @ViewBuilder private func orderActions(for tab: Browser, previous: Browser?, next: Browser?) -> some View {
@@ -330,6 +379,18 @@ private struct TabCard: View {
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .accessibilityLabel(L("Angepinnt", "Pinned"))
+                            }
+                            if tab.keepsAwake {
+                                Image(systemName: "bolt.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel(L("Wach gehalten", "Kept awake"))
+                            }
+                            if tab.isMuted {
+                                Image(systemName: "speaker.slash.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .accessibilityLabel(L("Stummgeschaltet", "Muted"))
                             }
                             TabTitle(title: tab.label, maxLines: 2)
                                 .font(.subheadline.weight(.semibold))

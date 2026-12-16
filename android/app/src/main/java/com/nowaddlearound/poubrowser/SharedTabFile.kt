@@ -37,6 +37,12 @@ internal object SharedTabFile {
         return JSONObject().put("format", 1).put("tabs", JSONArray(addresses)).toString()
     }
 
+    fun snapshot(urls: List<String>): ByteArray? {
+        val sanitized = urls.mapNotNull(::address).distinct().take(MAX_TABS)
+        if (sanitized.isEmpty()) return null
+        return encode(sanitized).toByteArray(Charsets.UTF_8)
+    }
+
     fun decode(raw: String): List<HttpUrl> {
         require(raw.toByteArray().size <= MAX_BYTES)
         val reader = JSONTokener(raw)

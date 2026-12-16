@@ -14,9 +14,7 @@ struct RuheApp: App {
     #endif
 
     init() {
-        #if os(macOS)
         Task { await Blocker.shared.start() }
-        #endif
         // Background sound and picture-in-picture are only granted to apps whose audio counts as playback.
         #if os(iOS)
         try? AVAudioSession.sharedInstance().setCategory(.playback)
@@ -195,7 +193,20 @@ private struct BrowserTabCommands: Commands {
             PageActionMenuItems(session: session)
         }
         #else
-        CommandMenu(L("Darstellung", "View")) { PageActionMenuItems(session: session) }
+        CommandMenu(L("Darstellung", "View")) {
+            if session?.allowsSplitView == true {
+                Button(session?.showsBookmarksBar == true ? L("Lesezeichenleiste ausblenden", "Hide Bookmarks Bar") : L("Lesezeichenleiste einblenden", "Show Bookmarks Bar")) {
+                    session?.showsBookmarksBar.toggle()
+                }
+                .keyboardShortcut("b", modifiers: [.command, .shift])
+                Button(session?.verticalTabs == true ? L("Tabs oben anzeigen", "Show Tabs on Top") : L("Tabs seitlich anzeigen", "Show Tabs on the Side")) {
+                    session?.verticalTabs.toggle()
+                }
+                .keyboardShortcut("s", modifiers: [.command, .shift])
+                Divider()
+            }
+            PageActionMenuItems(session: session)
+        }
         #endif
         CommandMenu(L("Verlauf", "History")) {
             HistoryNavigationMenuItems(session: session)
@@ -206,11 +217,7 @@ private struct BrowserTabCommands: Commands {
             Divider()
             Button(L("Gesamtverlauf anzeigen", "Show Full History")) { session?.openLibrary(.history) }
                 .keyboardShortcut(BrowserMenuShortcut.history.binding)
-                #if os(macOS)
                 .disabled(session?.hasRegularTab != true)
-                #else
-                .disabled(session == nil)
-                #endif
             // Chrome has it under Fenster; Catalyst cannot add to that menu.
             Button(L("Downloads", "Downloads")) { session?.showsDownloads = true }
                 #if os(macOS)
@@ -241,10 +248,8 @@ private struct BrowserTabCommands: Commands {
         }
         CommandMenu(L("Tab", "Tab")) {
             TabAdjacentMenuItems(session: session)
-            #if os(macOS)
             Divider()
             CurrentTabMenuItems(session: session)
-            #endif
             Divider()
             TabJumpMenuItems(session: session)
         }
@@ -288,11 +293,9 @@ private struct PrintSaveMenuItems: View {
     var body: some View {
         let tab = session?.current
         let hasPage = tab?.hasCommittedPage == true
-        #if os(macOS)
         SavePageMenuItem(session: session)
         Button(L("Seite als PDF sichern …", "Save Page as PDF …")) { Task { await tab?.savePageAsPDF() } }
             .disabled(!hasPage || tab?.isLoading != false)
-        #endif
         Button(L("Drucken …", "Print …")) { tab?.printPage() }
             .keyboardShortcut(BrowserMenuShortcut.printPage.binding)
             .disabled(!hasPage)
@@ -330,11 +333,9 @@ private struct PageActionMenuItems: View {
         Button(L("Neu laden erzwingen", "Force Reload This Page")) { tab?.webView?.reloadFromOrigin() }
             .keyboardShortcut(BrowserMenuShortcut.forceReload.binding)
             .disabled(!hasPage)
-        #if os(macOS)
         Button(L("Lesemodus", "Reader Mode")) { session?.readerRequests += 1 }
             .keyboardShortcut(BrowserMenuShortcut.readerMode.binding)
             .disabled(!hasPage)
-        #endif
         Divider()
         Button(L("Originalgröße", "Actual Size")) { tab?.changeZoom(by: nil) }
             .keyboardShortcut(BrowserMenuShortcut.actualSize.binding)
@@ -396,21 +397,11 @@ private struct BookmarkThisTabMenuItem: View {
     let session: Session?
     var body: some View {
         let tab = session?.current
-        #if os(macOS)
         Button(session?.library.isBookmarked(tab?.address) == true ? L("Lesezeichen entfernen", "Remove Bookmark") : L("Lesezeichen für diesen Tab erstellen", "Bookmark This Tab")) {
             if let tab, let url = tab.address { session?.library.toggleBookmark(url, title: tab.label) }
         }
         .keyboardShortcut(BrowserMenuShortcut.bookmarkTab.binding)
         .disabled(tab?.address == nil)
-        #else
-        Button(L("Lesezeichen für diesen Tab erstellen", "Bookmark This Tab")) {
-            if let tab, let url = tab.address, let library = session?.library, !library.isBookmarked(url) {
-                library.toggleBookmark(url, title: tab.label)
-            }
-        }
-        .keyboardShortcut(BrowserMenuShortcut.bookmarkTab.binding)
-        .disabled(tab?.address == nil || session?.library.isBookmarked(tab?.address) == true)
-        #endif
     }
 }
 
@@ -434,23 +425,24 @@ private struct TabAdjacentMenuItems: View {
     }
 }
 
-#if os(macOS)
 private struct CurrentTabMenuItems: View {
     let session: Session?
     var body: some View {
         let tab = session?.current
         // One button for both, so ⌃⌘S is registered once. The tab to the right joins, or the one to the left
         // at the end of the row.
-        Button(session?.split.isEmpty == false ? L("Geteilte Ansicht beenden", "Close Split View") : L("Geteilte Ansicht mit nächstem Tab", "Split View with Next Tab")) {
-            guard let session else { return }
-            if !session.split.isEmpty { return session.split = [] }
-            if let index = session.tabs.firstIndex(where: { $0 === session.current }) {
-                session.showSplit(with: session.tabs[index + 1 < session.tabs.count ? index + 1 : index - 1])
+        if session?.allowsSplitView == true {
+            Button(session?.split.isEmpty == false ? L("Geteilte Ansicht beenden", "Close Split View") : L("Geteilte Ansicht mit nächstem Tab", "Split View with Next Tab")) {
+                guard let session else { return }
+                if !session.split.isEmpty { return session.split = [] }
+                if let index = session.tabs.firstIndex(where: { $0 === session.current }) {
+                    session.showSplit(with: session.tabs[index + 1 < session.tabs.count ? index + 1 : index - 1])
+                }
             }
+            .keyboardShortcut("s", modifiers: [.command, .control])
+            .disabled((session?.tabs.count ?? 0) < 2)
+            Divider()
         }
-        .keyboardShortcut("s", modifiers: [.command, .control])
-        .disabled((session?.tabs.count ?? 0) < 2)
-        Divider()
         Button(L("Tab duplizieren", "Duplicate Tab")) {
             if let url = tab?.address { _ = session?.openInNewTab(url, inBackground: false) }
         }
@@ -481,6 +473,12 @@ private struct CurrentTabMenuItems: View {
             if let tabs = session?.tabs, let index = tabs.firstIndex(where: { $0 === tab }) { tabs[(index + 1)...].filter { !$0.isPinned }.forEach { session?.close($0) } }
         }
         .disabled(session?.tabs.last === tab)
+        let duplicates = session?.duplicateTabs.count ?? 0
+        if duplicates > 0 {
+            Button(L("\(duplicates) doppelte Tabs schließen", "Close \(duplicates) Duplicate Tabs")) {
+                session?.closeDuplicateTabs()
+            }
+        }
     }
 
     private func moveTab(by offset: Int) {
@@ -488,7 +486,6 @@ private struct CurrentTabMenuItems: View {
         _ = session.moveTab(tab, toward: destination)
     }
 }
-#endif
 
 private struct TabJumpMenuItems: View {
     let session: Session?

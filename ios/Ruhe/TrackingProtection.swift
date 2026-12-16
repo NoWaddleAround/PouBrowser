@@ -1,4 +1,3 @@
-#if os(macOS)
 enum TrackingProtection: String {
     case system, basic, balanced, strict
 
@@ -15,4 +14,3 @@ enum TrackingProtection: String {
         return (lists, cookies, self == .strict && lists && !isPopup)
     }
 }
-#endif

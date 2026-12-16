@@ -58,7 +58,6 @@ enum SharedTabFile {
         return unique(urls)
     }
 
-    #if os(macOS)
     static func snapshot(_ urls: [URL]) throws -> Data? {
         let document = document(for: urls)
         guard !document.tabs.isEmpty else { return nil }
@@ -71,7 +70,6 @@ enum SharedTabFile {
         }
         return try decode(data)
     }
-    #endif
 
     private static func unique(_ urls: [URL]) -> [URL] {
         var seen = Set<URL>()

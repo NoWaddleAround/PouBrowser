@@ -193,4 +193,81 @@ class SavedTabsTest {
         assertTrue(TabOrder.move(tabs, last, first))
         assertEquals(listOf(pinned, last, unrelated, first, privateTab, popup), tabs)
     }
+
+    @Test fun startupModeRoundTripsAndDefaultsToPrevious() {
+        for (mode in StartupMode.entries) {
+            assertEquals(mode, StartupMode.fromStored(mode.stored))
+        }
+        assertEquals(StartupMode.PREVIOUS, StartupMode.fromStored(null))
+        assertEquals(StartupMode.PREVIOUS, StartupMode.fromStored("invalid"))
+    }
+
+    @Test fun duplicateTabsKeepsCurrentPinnedPopupsAndEarlierTabsWithinSameMode() {
+        fun tab(url: String?, pinned: Boolean = false, privateProfile: String? = null, opener: BrowserSession.Tab? = null) =
+            BrowserSession.Tab(url?.let(BrowserPolicy::webUrl), profile = privateProfile).apply {
+                isPinned = pinned
+                this.opener = opener
+            }
+
+        val pinnedA = tab("https://a.example/", pinned = true)
+        val aDupOfPinned = tab("https://a.example/")
+        val bFirst = tab("https://b.example/")
+        val bSecond = tab("https://b.example/")
+        val cEarlier = tab("https://c.example/")
+        val cCurrent = tab("https://c.example/")
+        val cLater = tab("https://c.example/")
+        val popup = tab("https://b.example/", opener = bFirst)
+        val blank = tab(null)
+        val privateSame = tab("https://b.example/", privateProfile = "private-1")
+        val privateDup = tab("https://b.example/", privateProfile = "private-1")
+
+        val all = listOf(pinnedA, aDupOfPinned, bFirst, bSecond, cEarlier, cCurrent, cLater, popup, blank, privateSame, privateDup)
+        val regularDuplicates = TabOrder.duplicateTabs(
+            tabs = all,
+            current = cCurrent,
+            isPrivate = { it.isPrivate },
+            isTemporaryPopup = { it.opener != null },
+            isPinned = { it.isPinned },
+            urlOf = { it.address?.toString() },
+        )
+        assertEquals(listOf(aDupOfPinned, bSecond, cEarlier, cLater), regularDuplicates)
+
+        val privateDuplicates = TabOrder.duplicateTabs(
+            tabs = all,
+            current = privateSame,
+            isPrivate = { it.isPrivate },
+            isTemporaryPopup = { it.opener != null },
+            isPinned = { it.isPinned },
+            urlOf = { it.address?.toString() },
+        )
+        assertEquals(listOf(privateDup), privateDuplicates)
+        assertTrue(TabOrder.duplicateTabs(all, null, { it.isPrivate }, { it.opener != null }, { it.isPinned }, { it.address?.toString() }).isEmpty())
+    }
+
+    @Test fun rememberOpenerRespectsPrivateBoundary() {
+        val regular = BrowserSession.Tab(title = "regular")
+        val regularChild = BrowserSession.Tab(title = "child")
+        val privateTab = BrowserSession.Tab(title = "private", profile = "private-1")
+        val privateChild = BrowserSession.Tab(title = "private-child", profile = "private-1")
+
+        regularChild.rememberOpener(regular)
+        assertEquals(regular.id, regularChild.returnTabId)
+
+        val cross = BrowserSession.Tab(title = "cross")
+        cross.rememberOpener(privateTab)
+        assertNull(cross.returnTabId)
+
+        privateChild.rememberOpener(privateTab)
+        assertEquals(privateTab.id, privateChild.returnTabId)
+    }
+
+    @Test fun closedTabNavigationStateIsNeverSerialized() {
+        val closed = ClosedTabs(null)
+        val tab = BrowserSession.Tab(BrowserPolicy.webUrl("https://example.test/nav"), "Nav")
+        closed.record(tab, null, 0, navigationState = null)
+        val encoded = closed.encode()
+        assertFalse(encoded.contains("navigationState"))
+        val restored = ClosedTabs(encoded)
+        assertNull(restored.latest.single().navigationState)
+    }
 }

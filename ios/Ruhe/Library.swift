@@ -2,6 +2,8 @@ import Foundation
 import Observation
 #if os(macOS)
 import AppKit
+#else
+import UIKit
 #endif
 
 final class BookmarkCollection: Codable {
@@ -35,9 +37,7 @@ final class Library {
         var folderPath: [String] { Self.cleanFolder(folder ?? []) }
 
         func matchesLibrarySearch(_ needle: String) -> Bool {
-            #if os(macOS)
             if BrowserLink.webURL(url) != nil, url.absoluteString.lowercased().contains(needle) { return true }
-            #endif
             return title.lowercased().contains(needle) || Library.bare(url).contains(needle)
                 || folderPath.contains { $0.lowercased().contains(needle) }
         }
@@ -71,7 +71,6 @@ final class Library {
     var quickLinks: [Shortcut]? {
         didSet { defaults.set(quickLinks.flatMap { try? JSONEncoder().encode($0) }, forKey: "quickLinks") }
     }
-    #if os(macOS)
     private struct StoredIcon: Codable {
         let png: Data
         let date: Date
@@ -88,9 +87,6 @@ final class Library {
     @ObservationIgnored private var decodedIcons: [String: BrowserImage] = [:]
     @ObservationIgnored private var darkIconOrigins = Set<String>()
     @ObservationIgnored private var inputChoices: [String: [String: InputChoice]] = [:]
-    #else
-    private var siteIcons: [String: BrowserImage] = [:]
-    #endif
 
     nonisolated static let maxHistory = 1000
     @ObservationIgnored private(set) var historyDeletionGeneration = 0
@@ -102,7 +98,6 @@ final class Library {
         self.defaults = defaults
         bookmarksFile = folder.appending(path: "bookmarks.json")
         historyFile = folder.appending(path: "history.json")
-        #if os(macOS)
         iconsFile = folder.appending(path: "site-icons.json")
         inputHistoryFile = folder.appending(path: "input-history.json")
         if let data = try? Data(contentsOf: iconsFile), data.count <= 8_000_000 {
@@ -111,7 +106,6 @@ final class Library {
         if let data = try? Data(contentsOf: inputHistoryFile), data.count <= 1_000_000 {
             inputChoices = (try? JSONDecoder().decode([String: [String: InputChoice]].self, from: data)) ?? [:]
         }
-        #endif
         bookmarkCollection = Self.readBookmarks(bookmarksFile)
         history = Self.read(historyFile)
         showsStartPageShortcuts = defaults.object(forKey: "showsStartPageShortcuts") as? Bool ?? true
@@ -250,23 +244,15 @@ final class Library {
         let name = (title?.isEmpty == false ? title : nil) ?? url.host() ?? url.absoluteString
         let key = Self.key(url)
         if let index = history.firstIndex(where: { Self.key($0.url) == key }) {
-            #if os(macOS)
             if !countsAsVisit && history[index].title == name { return }
-            #endif
             var entry = history.remove(at: index)
             entry.title = name
             if countsAsVisit {
-                #if os(macOS)
                 entry.url = url
-                #endif
                 entry.visits += 1
                 entry.date = .now
             }
-            #if os(macOS)
             history.insert(entry, at: countsAsVisit ? 0 : index)
-            #else
-            history.insert(entry, at: 0)
-            #endif
         } else {
             guard countsAsVisit else { return }
             history.insert(Entry(url: url, title: name, date: .now), at: 0)
@@ -283,7 +269,6 @@ final class Library {
             let host = entry.url.host()?.lowercased() ?? ""
             return host == site || host.hasSuffix("." + site)
         }
-        #if os(macOS)
         guard removeIcons(where: { origin, _ in
             guard let host = URL(string: origin)?.host?.lowercased() else { return true }
             return host == site || host.hasSuffix("." + site)
@@ -296,26 +281,18 @@ final class Library {
             }
         }
         return saved
-        #else
-        history.removeAll(where: matches)
-        quickLinks?.removeAll { $0.fromHistory && matches($0.entry) }
-        return Self.write(history, to: historyFile)
-        #endif
     }
 
-    #if os(macOS)
     private func saveHistory(_ kept: [Entry], removingShortcuts matches: (Entry) -> Bool) -> Bool {
         guard Self.write(kept, to: historyFile) else { return false }
         history = kept
         quickLinks?.removeAll { $0.fromHistory && matches($0.entry) }
         return true
     }
-    #endif
 
     @discardableResult
     func removeHistory(_ entry: Entry) -> Bool {
         historyDeletionGeneration &+= 1
-        #if os(macOS)
         if let origin = Self.origin(entry.url), !history.contains(where: { $0 != entry && Self.origin($0.url) == origin }) {
             guard removeIcons(where: { key, _ in key == origin }) else { return false }
         }
@@ -323,11 +300,6 @@ final class Library {
         let saved = saveHistory(history.filter { $0 != entry }) { Self.key($0.url) == key }
         if saved { pruneInputChoices { Self.key($0) == key } }
         return saved
-        #else
-        history.removeAll { $0 == entry }
-        quickLinks?.removeAll { $0.fromHistory && Self.key($0.entry.url) == Self.key(entry.url) }
-        return Self.write(history, to: historyFile)
-        #endif
     }
 
     func clearHistory(since cutoff: Date? = nil) -> Bool {
@@ -335,10 +307,8 @@ final class Library {
         if let cutoff {
             let removed = Set(history.lazy.filter { $0.date >= cutoff }.map { Self.key($0.url) })
             let kept = history.filter { !removed.contains(Self.key($0.url)) }
-            #if os(macOS)
             let removedOrigins = Set(history.lazy.filter { $0.date >= cutoff }.compactMap { Self.origin($0.url) })
             guard removeIcons(where: { origin, icon in icon.date >= cutoff || removedOrigins.contains(origin) }) else { return false }
-            #endif
             guard kept == history || Self.write(kept, to: historyFile) else { return false }
             history = kept
             let retained = Set(kept.map { Self.key($0.url) })
@@ -349,14 +319,12 @@ final class Library {
             }
             return true
         }
-        #if os(macOS)
         guard deleteIconFile() else { return false }
         storedIcons = [:]
         decodedIcons = [:]
         darkIconOrigins.removeAll()
         inputChoices = [:]
         try? FileManager.default.removeItem(at: inputHistoryFile)
-        #endif
         do {
             try FileManager.default.removeItem(at: historyFile)
         } catch let error as NSError {
@@ -364,9 +332,6 @@ final class Library {
         }
         history = []
         quickLinks?.removeAll(where: \.fromHistory)
-        #if !os(macOS)
-        siteIcons = [:]
-        #endif
         return true
     }
 
@@ -386,7 +351,6 @@ final class Library {
         return Array((marked + visited).prefix(limit))
     }
 
-    #if os(macOS)
     private static func currentDay() -> Int {
         Int(Date.now.timeIntervalSince1970 / 86_400)
     }
@@ -540,7 +504,6 @@ final class Library {
         let address = raw.dropFirst(raw.hasPrefix("https://") ? 8 : raw.hasPrefix("http://") ? 7 : 0)
         return String(!text.hasPrefix("www.") && address.hasPrefix("www.") ? address.dropFirst(4) : address)
     }
-    #endif
 
     /// Start page tiles: bookmarks, or the most visited pages when there are none.
     var favourites: (entries: [Entry], areBookmarks: Bool) {
@@ -555,28 +518,30 @@ final class Library {
     }
 
     func icon(for url: URL?) -> BrowserImage? {
-        #if os(macOS)
         guard let origin = url.flatMap(Self.origin) else { return nil }
         if let cached = decodedIcons[origin] { return cached }
-        guard let stored = storedIcons[origin], let image = NSImage(data: stored.png) else { return nil }
+        guard let stored = storedIcons[origin], let image = BrowserImage(data: stored.png) else { return nil }
         decodedIcons[origin] = image
         if Self.isDarkImage(image) { darkIconOrigins.insert(origin) } else { darkIconOrigins.remove(origin) }
         return image
-        #else
-        url.flatMap(Self.origin).flatMap { siteIcons[$0] }
-        #endif
     }
 
-    #if os(macOS)
     func isDarkIcon(for url: URL?) -> Bool {
         guard let origin = url.flatMap(Self.origin) else { return false }
         if decodedIcons[origin] == nil { _ = icon(for: url) }
         return darkIconOrigins.contains(origin)
     }
 
-    private static func isDarkImage(_ image: NSImage) -> Bool {
-        guard let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              cg.width > 0, cg.height > 0 else { return false }
+    private static func cgImage(of image: BrowserImage) -> CGImage? {
+        #if os(macOS)
+        image.cgImage(forProposedRect: nil, context: nil, hints: nil)
+        #else
+        image.cgImage
+        #endif
+    }
+
+    private static func isDarkImage(_ image: BrowserImage) -> Bool {
+        guard let cg = cgImage(of: image), cg.width > 0, cg.height > 0 else { return false }
         let size = 16
         var pixels = [UInt8](repeating: 0, count: size * size * 4)
         guard let ctx = CGContext(
@@ -597,15 +562,17 @@ final class Library {
         }
         return count > 0 && (totalLum / Double(count)) < 0.22
     }
-    #endif
 
     func setIcon(_ icon: BrowserImage, for url: URL) {
         guard let origin = Self.origin(url) else { return }
+        guard let image = Self.cgImage(of: icon),
+              (1...64).contains(image.width), (1...64).contains(image.height) else { return }
         #if os(macOS)
-        guard let image = icon.cgImage(forProposedRect: nil, context: nil, hints: nil),
-              (1...64).contains(image.width), (1...64).contains(image.height),
-              let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]),
-              png.count <= 20_000 else { return }
+        let png = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])
+        #else
+        let png = icon.pngData()
+        #endif
+        guard let png, png.count <= 20_000 else { return }
         if storedIcons[origin] == nil, storedIcons.count >= 256,
            let oldest = storedIcons.min(by: { $0.value.date < $1.value.date })?.key {
             storedIcons.removeValue(forKey: oldest)
@@ -613,18 +580,13 @@ final class Library {
             darkIconOrigins.remove(oldest)
         }
         storedIcons[origin] = StoredIcon(png: png, date: .now)
-        let decoded = NSImage(data: png) ?? icon
+        let decoded = BrowserImage(data: png) ?? icon
         decodedIcons[origin] = decoded
         if Self.isDarkImage(decoded) { darkIconOrigins.insert(origin) } else { darkIconOrigins.remove(origin) }
         Self.write(storedIcons, to: iconsFile)
-        #else
-        if siteIcons.count >= 128 { siteIcons.removeAll(keepingCapacity: true) }
-        siteIcons[origin] = icon
-        #endif
     }
 
     private static func origin(_ url: URL) -> String? {
-        #if os(macOS)
         guard BrowserLink.webURL(url) != nil,
               var parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
               let scheme = parts.scheme?.lowercased(), let host = parts.host?.lowercased() else { return nil }
@@ -635,13 +597,8 @@ final class Library {
         parts.query = nil
         parts.fragment = nil
         return parts.string
-        #else
-        guard let scheme = url.scheme, let host = url.host else { return nil }
-        return "\(scheme)://\(host):\(url.port ?? (scheme == "https" ? 443 : 80))"
-        #endif
     }
 
-    #if os(macOS)
     private func removeIcons(where matches: (String, StoredIcon) -> Bool) -> Bool {
         let kept = storedIcons.filter { !matches($0.key, $0.value) }
         if kept.count == storedIcons.count { return true }
@@ -664,7 +621,6 @@ final class Library {
             return error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError
         }
     }
-    #endif
 
     // MARK: Files
 
@@ -708,8 +664,7 @@ final class Library {
     }
 }
 
-#if os(macOS)
-/// Pure-Swift local arithmetic evaluator for the macOS address bar (no NSExpression, no network).
+/// Pure-Swift local arithmetic evaluator for the address bar (no NSExpression, no network).
 enum MacAddressCalculator {
     static func evaluate(_ input: String) -> String? {
         let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -854,4 +809,3 @@ enum MacAddressCalculator {
         }
     }
 }
-#endif

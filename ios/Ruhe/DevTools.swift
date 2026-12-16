@@ -50,16 +50,18 @@ extension Browser {
         #endif
     }
 
-    #if os(macOS)
     func savePageAsPDF() async {
         guard session.current === self, !session.isProfileHidden, hasCommittedPage, !isLoading,
-              let webView, let window = webView.window, window.attachedSheet == nil else { return }
+              let webView else { return }
         let revision = navigationRevision
         let name = label.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        let fileName = DownloadReceipt.fileName(name.isEmpty ? "Page.pdf" : name + ".pdf")
+        #if os(macOS)
+        guard let window = webView.window, window.attachedSheet == nil else { return }
         let panel = NSSavePanel()
         panel.allowedContentTypes = [.pdf]
         panel.canCreateDirectories = true
-        panel.nameFieldStringValue = DownloadReceipt.fileName(name.isEmpty ? "Page.pdf" : name + ".pdf")
+        panel.nameFieldStringValue = fileName
         panel.directoryURL = URL.downloadsDirectory
         if !isPrivate { try? session.downloads.withCurrentFolder { panel.directoryURL = $0 } }
         guard await panel.beginSheetModal(for: window) == .OK, let target = panel.url else { return }
@@ -80,8 +82,24 @@ extension Browser {
         } catch {
             show(L("PDF konnte nicht gespeichert werden", "Could not save the PDF"), symbol: "exclamationmark.triangle.fill")
         }
+        #else
+        do {
+            let folder = try DownloadTransfer.stagingFolder()
+            let staged = folder.appending(path: fileName, directoryHint: .notDirectory)
+            try await PagePDF.render(webView, title: name, to: staged)
+            guard session.current === self, !session.isProfileHidden, navigationRevision == revision,
+                  self.webView === webView else {
+                DownloadTransfer.clean(staged)
+                return
+            }
+            let data = try Data(contentsOf: staged, options: .mappedIfSafe)
+            DownloadTransfer.clean(staged)
+            try savePageArchive(data, fileName: fileName)
+        } catch {
+            show(L("PDF konnte nicht gespeichert werden", "Could not save the PDF"), symbol: "exclamationmark.triangle.fill")
+        }
+        #endif
     }
-    #endif
 
     /// Saves the page together with the resources captured by WebKit.
     func savePage() async {

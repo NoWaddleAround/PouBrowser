@@ -70,6 +70,7 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import android.widget.Toast
 import android.window.OnBackInvokedDispatcher
 import androidx.core.content.pm.ShortcutInfoCompat
 import androidx.core.content.pm.ShortcutManagerCompat
@@ -92,13 +93,33 @@ class MainActivity : Activity(), BrowserSession.Events {
     private lateinit var sync: Sync
     private lateinit var passwordVault: PasswordVaultFlow
     private lateinit var blocker: TrackerBlocker
+    private lateinit var iconCache: SiteIconCache
+    private lateinit var networkReconnect: NetworkReconnect
+    private lateinit var tabShares: TabSharesController
     private lateinit var root: FrameLayout
     private lateinit var browser: LinearLayout
     private lateinit var webHost: FrameLayout
+    private lateinit var primaryFocusBar: View
+    private lateinit var splitDivider: View
+    private lateinit var splitPane: FrameLayout
+    private lateinit var splitWebHost: FrameLayout
+    private lateinit var splitFocusBar: View
+    private var splitFocused = false
     private lateinit var emptyPage: View
+    private lateinit var startNormalBox: LinearLayout
+    private lateinit var startPrivateBox: LinearLayout
     private lateinit var startHint: TextView
     private lateinit var favourites: LinearLayout
     private lateinit var blockedTotal: TextView
+    private lateinit var errorOverlay: View
+    private lateinit var errorIcon: ImageView
+    private lateinit var errorTitle: TextView
+    private lateinit var errorDesc: TextView
+    private lateinit var errorHost: TextView
+    private lateinit var errorPrimaryBtn: View
+    private lateinit var errorSecondaryRow: LinearLayout
+    private lateinit var hoverPill: TextView
+    private lateinit var downloadProgressButton: TextView
     private lateinit var settingsButton: ImageButton
     private lateinit var blockedBadge: TextView
     private lateinit var suggestions: ListPopupWindow
@@ -145,6 +166,12 @@ class MainActivity : Activity(), BrowserSession.Events {
         noticeDestination = null
         noticeRun = null
     }
+    private val downloadProgressTick = object : Runnable {
+        override fun run() {
+            if (isDestroyed || !::downloadProgressButton.isInitialized) return
+            updateDownloadProgressButton()
+        }
+    }
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
     private var showingTabs = false
     private var openingTabs = false
@@ -167,7 +194,30 @@ class MainActivity : Activity(), BrowserSession.Events {
         blocker = app.blocker
         val selected = app.profiles.selected
         val profile = selected?.takeIf(::prepareProfile) ?: BrowserProfile.Default
+        iconCache = SiteIconCache(profile.files(this, "site-icons"))
+        networkReconnect = NetworkReconnect(this)
         session = BrowserSession(this, blocker, this, profile)
+        tabShares = TabSharesController(
+            activity = this,
+            canShare = { session.canShareTabs },
+            tabsForSharing = { session.tabsForSharing().map { it.toString() } },
+            allowsUrl = { raw -> BrowserPolicy.webUrl(raw)?.let(session::allowsRetainingAddress) == true },
+            profileName = { session.profile.title },
+            onOpenTabs = { urls -> session.openSharedTabs(urls) },
+            onPickImport = {
+                val pick = Intent(Intent.ACTION_OPEN_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("application/json")
+                pickDocument(pick, PICK_TAB_SHARE_IMPORT)
+            },
+            onCreateExport = { fileName ->
+                val create = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                    .addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("application/json")
+                    .putExtra(Intent.EXTRA_TITLE, fileName.ifBlank { "PouBrowser-Tabs.json" })
+                pickDocument(create, PICK_TAB_SHARE_EXPORT)
+            },
+        )
         if (selected == profile && state?.getString(HISTORY_PICK_PROFILE) == profile.storageName("library")) {
             historyPick = HistoryPick(session, session.library.historyDeletionGeneration)
         }
@@ -230,10 +280,74 @@ class MainActivity : Activity(), BrowserSession.Events {
         browser.addView(bars[0])
         browser.addView(makeFindBar())
         val page = FrameLayout(this)
+        val panes = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         webHost = FrameLayout(this)
+        primaryFocusBar = View(this).apply {
+            setBackgroundColor(getColor(R.color.accent))
+            visibility = View.GONE
+        }
+        val primaryPane = object : FrameLayout(this) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN && splitFocused) {
+                    splitFocused = false
+                    updateSplitFocusBars()
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
+            addView(webHost, fillFrame)
+            addView(primaryFocusBar, FrameLayout.LayoutParams(-1, dp(2), Gravity.TOP))
+        }
+        splitDivider = View(this).apply {
+            setBackgroundColor(getColor(R.color.line))
+            visibility = View.GONE
+        }
+        splitWebHost = FrameLayout(this)
+        splitFocusBar = View(this).apply {
+            setBackgroundColor(getColor(R.color.accent))
+            visibility = View.GONE
+        }
+        val closeSplitBtn = icon(R.drawable.ic_close, L("Geteilte Ansicht schließen", "Close split view")) {
+            session.closeSplit()
+        }.apply {
+            background = pressable(getColor(R.color.panel), 24, getColor(R.color.line))
+        }
+        splitPane = object : FrameLayout(this) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                if (ev.actionMasked == MotionEvent.ACTION_DOWN && !splitFocused) {
+                    splitFocused = true
+                    updateSplitFocusBars()
+                }
+                return super.dispatchTouchEvent(ev)
+            }
+        }.apply {
+            visibility = View.GONE
+            addView(splitWebHost, fillFrame)
+            addView(splitFocusBar, FrameLayout.LayoutParams(-1, dp(2), Gravity.TOP))
+            addView(closeSplitBtn, FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP or Gravity.END).apply {
+                topMargin = dp(8)
+                marginEnd = dp(8)
+            })
+        }
+        panes.addView(primaryPane, LinearLayout.LayoutParams(0, -1, 1f))
+        panes.addView(splitDivider, LinearLayout.LayoutParams(dp(1), -1))
+        panes.addView(splitPane, LinearLayout.LayoutParams(0, -1, 1f))
         emptyPage = startPage()
-        page.addView(webHost, fillFrame)
+        errorOverlay = makeErrorOverlay()
+        hoverPill = label("", 12f, R.color.muted).apply {
+            background = rounded(getColor(R.color.panel), 8, getColor(R.color.line))
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            visibility = View.GONE
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        page.addView(panes, fillFrame)
         page.addView(emptyPage, fillFrame)
+        page.addView(errorOverlay, fillFrame)
+        page.addView(hoverPill, FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM or Gravity.START).apply {
+            setMargins(dp(8), dp(8), dp(8), dp(8))
+        })
         page.addView(makeNotice(), FrameLayout.LayoutParams(-1, -2, Gravity.TOP).apply {
             setMargins(dp(10), dp(8), dp(10), 0)
         })
@@ -272,6 +386,18 @@ class MainActivity : Activity(), BrowserSession.Events {
             },
             onReopen = ::showRecentlyClosed,
             onDone = ::closeOverview,
+            iconCache = iconCache,
+            onOpenTabShares = {
+                closeOverview()
+                tabShares.show()
+            },
+            onOpenSplit = { tab ->
+                showingTabs = false
+                clearNotice()
+                closeFindBar()
+                session.showSplit(tab)
+                syncLayers()
+            },
         )
         videoHost = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val videoActions = LinearLayout(this)
@@ -310,11 +436,22 @@ class MainActivity : Activity(), BrowserSession.Events {
         gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(8), 0, dp(8), 0)
         setBackgroundColor(getColor(R.color.panel))
-        back = icon(R.drawable.ic_back, L("Zurück", "Back")) { session.goHistory(-1) }
+        back = icon(R.drawable.ic_back, L("Zurück", "Back")) { session.goBack() }
         forward = icon(R.drawable.ic_forward, L("Vorwärts", "Forward")) { session.goHistory(1) }
         addView(back, barItem.apply { marginEnd = dp(4) })
         addView(forward, barItem)
         addView(View(this@MainActivity), LinearLayout.LayoutParams(0, dp(1), 1f))
+        downloadProgressButton = actionLabel("0%", action = ::openDownloads).apply {
+            textSize = 12f
+            minWidth = dp(48)
+            minimumWidth = dp(48)
+            setPadding(dp(8), 0, dp(8), 0)
+            fontFeatureSettings = "'tnum'"
+            background = pressable(Color.TRANSPARENT, 12)
+            leadingIcon(R.drawable.ic_download)
+            visibility = View.GONE
+        }
+        addView(downloadProgressButton, LinearLayout.LayoutParams(-2, dp(48)).apply { marginEnd = dp(4) })
         // The settings button carries the number of requests stopped on the page in front, as on iOS.
         addView(FrameLayout(this@MainActivity).apply {
             settingsButton = icon(R.drawable.ic_settings, L("Einstellungen", "Settings"), ::showSettings)
@@ -386,7 +523,7 @@ class MainActivity : Activity(), BrowserSession.Events {
             fontFeatureSettings = "'tnum'"
             setPadding(0, 0, dp(10), 0)
         }
-        field.addView(findInput, LinearLayout.LayoutParams(0, dp(42), 1f))
+        field.addView(findInput, LinearLayout.LayoutParams(0, dp(48), 1f))
         field.addView(findCount, LinearLayout.LayoutParams(-2, -2))
         addView(field, LinearLayout.LayoutParams(0, -2, 1f))
         addView(icon(R.drawable.ic_up, L("Vorheriger Treffer", "Previous match")) { session.activeView.findNext(false) }, barItem)
@@ -427,8 +564,8 @@ class MainActivity : Activity(), BrowserSession.Events {
             background = rounded(getColor(R.color.field), 12)
         }
         addressField = field
-        siteConnectionButton = icon(R.drawable.ic_globe, L("Verbindungsdetails", "Connection Details")) {
-            showSiteConnection()
+        siteConnectionButton = icon(R.drawable.ic_shield, L("Website-Schutz", "Site protection")) {
+            showSiteProtection()
         }
         field.addView(siteConnectionButton, barItem)
         address = EditText(this@MainActivity).apply {
@@ -457,6 +594,14 @@ class MainActivity : Activity(), BrowserSession.Events {
                     !(key?.keyCode == KeyEvent.KEYCODE_ENTER && key.action == KeyEvent.ACTION_DOWN)
                 ) return@setOnEditorActionListener false
                 val entered = text.toString()
+                val calc = AddressCalculator.evaluate(entered)
+                if (calc != null) {
+                    getSystemService(ClipboardManager::class.java)
+                        ?.setPrimaryClip(ClipData.newPlainText("Result", calc))
+                    endEditing()
+                    notice(L("= $calc (kopiert)", "= $calc (copied)"))
+                    return@setOnEditorActionListener true
+                }
                 endEditing()
                 clearNotice()
                 closeFindBar()
@@ -505,33 +650,129 @@ class MainActivity : Activity(), BrowserSession.Events {
             anchorView = field
             inputMethodMode = ListPopupWindow.INPUT_METHOD_NEEDED
             setOnItemClickListener { parent, _, position, _ ->
-                if (session.current.isPrivate || switchingProfile || wiping) return@setOnItemClickListener
-                val page = parent.getItemAtPosition(position) as Page
-                endEditing()
-                clearNotice()
-                closeFindBar()
-                BrowserPolicy.webUrl(page.url)?.let(session::open)
+                if (switchingProfile || wiping) return@setOnItemClickListener
+                when (val row = parent.getItemAtPosition(position) as? SuggestionRow ?: return@setOnItemClickListener) {
+                    is SuggestionRow.Calc -> {
+                        getSystemService(ClipboardManager::class.java)
+                            ?.setPrimaryClip(ClipData.newPlainText("Result", row.result))
+                        endEditing()
+                        notice(L("Ergebnis kopiert: ${row.result}", "Result copied: ${row.result}"))
+                    }
+                    is SuggestionRow.Entry -> {
+                        val query = address.text.toString()
+                        if (!session.current.isPrivate) {
+                            session.library.recordInputChoice(query, row.item.page.url)
+                        }
+                        endEditing()
+                        clearNotice()
+                        closeFindBar()
+                        if (row.item.isOpenTab) {
+                            val targetKey = bookmarkKey(row.item.page.url) ?: row.item.page.url
+                            val openTab = session.tabs.firstOrNull { tab ->
+                                !tab.isPrivate && (tab.address?.let(::pageKey) == targetKey || tab.address?.toString() == row.item.page.url)
+                            }
+                            if (openTab != null) {
+                                session.select(openTab)
+                                return@setOnItemClickListener
+                            }
+                        }
+                        BrowserPolicy.webUrl(row.item.page.url)?.let(session::open)
+                    }
+                }
             }
         }
     }
 
-    /** Matches from bookmarks and history only: typed text never leaves the device. */
+    private sealed class SuggestionRow {
+        data class Calc(val result: String) : SuggestionRow()
+        data class Entry(val item: SuggestionItem) : SuggestionRow()
+    }
+
+    /** Matches from open tabs, bookmarks, history, and local calculator only: typed text never leaves the device. */
     private fun updateSuggestions() {
         val text = address.text.toString()
         // Focusing fills in the current address; suggestions start once the user types.
-        val matches = if (!address.hasFocus() || text == session.current.address?.toString()) emptyList()
-        else suggest(text, session.library.bookmarks, session.library.history, isPrivate = session.current.isPrivate)
-        if (matches.isEmpty()) {
+        if (!address.hasFocus() || text.isBlank() || text == session.current.address?.toString()) {
             clearSuggestions()
             return
         }
-        suggestions.setAdapter(pageAdapter(matches))
+        val rows = ArrayList<SuggestionRow>()
+        AddressCalculator.evaluate(text)?.let { rows += SuggestionRow.Calc(it) }
+        if (!session.current.isPrivate) {
+            val openTabs = session.tabs.mapNotNull { tab ->
+                if (tab.isPrivate) return@mapNotNull null
+                val url = tab.address?.toString() ?: return@mapNotNull null
+                Page(url, tab.title, 0L)
+            }
+            for (item in session.library.suggestEntries(text, openTabs = openTabs)) {
+                rows += SuggestionRow.Entry(item)
+            }
+        }
+        if (rows.isEmpty()) {
+            clearSuggestions()
+            return
+        }
+        suggestions.setAdapter(suggestionAdapter(rows))
         suggestions.show()
     }
 
     private fun clearSuggestions() {
         suggestions.dismiss()
         suggestions.setAdapter(null)
+    }
+
+    private fun suggestionAdapter(rows: List<SuggestionRow>) = object : ArrayAdapter<SuggestionRow>(this, 0, rows) {
+        override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+            return when (val row = getItem(position)!!) {
+                is SuggestionRow.Calc -> LinearLayout(context).apply {
+                    setPadding(dp(16), dp(8), dp(12), dp(8))
+                    minimumHeight = dp(60)
+                    gravity = Gravity.CENTER_VERTICAL
+                    addView(label("= ${row.result}", 18f, R.color.accent, bold = true).apply {
+                        fontFeatureSettings = "'tnum'"
+                        maxLines = 1
+                        ellipsize = TextUtils.TruncateAt.END
+                    }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(10) })
+                    addView(actionLabel(L("Kopieren", "Copy")) {
+                        getSystemService(ClipboardManager::class.java)
+                            ?.setPrimaryClip(ClipData.newPlainText("Result", row.result))
+                        endEditing()
+                        notice(L("Ergebnis kopiert: ${row.result}", "Result copied: ${row.result}"))
+                    }.apply {
+                        isFocusable = false
+                        isFocusableInTouchMode = false
+                    })
+                }
+                is SuggestionRow.Entry -> {
+                    val page = row.item.page
+                    val host = BrowserPolicy.webUrl(page.url)?.host?.removePrefix("www.") ?: page.url
+                    val text = LinearLayout(context).apply {
+                        orientation = LinearLayout.VERTICAL
+                        addView(label(page.title.ifBlank { host }, 16f).apply {
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        })
+                        addView(label(host, 13f, R.color.muted).apply {
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                        })
+                    }
+                    LinearLayout(context).apply {
+                        setPadding(dp(16), dp(8), dp(16), dp(8))
+                        minimumHeight = dp(60)
+                        gravity = Gravity.CENTER_VERTICAL
+                        addView(siteBadge(host, 36, page.url), LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(14) })
+                        addView(text, LinearLayout.LayoutParams(0, -2, 1f))
+                        if (row.item.isOpenTab) {
+                            addView(label(L("Zum Tab wechseln", "Switch to tab"), 12f, R.color.accent, bold = true).apply {
+                                background = rounded(getColor(R.color.field), 10)
+                                setPadding(dp(8), dp(4), dp(8), dp(4))
+                            }, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(8) })
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private fun pageAdapter(pages: List<Page>) = object : ArrayAdapter<Page>(this, 0, pages) {
@@ -553,19 +794,34 @@ class MainActivity : Activity(), BrowserSession.Events {
                 setPadding(dp(16), dp(8), dp(16), dp(8))
                 minimumHeight = dp(60)
                 gravity = Gravity.CENTER_VERTICAL
-                addView(siteBadge(host, 36), LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(14) })
+                addView(siteBadge(host, 36, page.url), LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(14) })
                 addView(text, LinearLayout.LayoutParams(0, -2, 1f))
             }
         }
     }
 
+    private fun isTablet() = resources.configuration.screenWidthDp >= 600
+
+    private fun isNightMode() =
+        (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+
     private fun startPage(): View = ScrollView(this).apply {
         setBackgroundColor(getColor(R.color.surface))
         isFillViewport = true
-        val content = LinearLayout(this@MainActivity).apply {
+        val maxContainerWidth = dp(640)
+        val container = object : FrameLayout(this@MainActivity) {
+            override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                val width = MeasureSpec.getSize(widthMeasureSpec)
+                val spec = if (width > maxContainerWidth) {
+                    MeasureSpec.makeMeasureSpec(maxContainerWidth, MeasureSpec.getMode(widthMeasureSpec))
+                } else widthMeasureSpec
+                super.onMeasure(spec, heightMeasureSpec)
+            }
+        }
+        startNormalBox = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setPadding(dp(24), dp(16), dp(24), dp(22))
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(dp(24), dp(24), dp(24), dp(24))
             addView(ImageView(this@MainActivity).apply {
                 setImageResource(R.mipmap.ic_launcher)
                 scaleType = ImageView.ScaleType.CENTER_CROP
@@ -576,35 +832,89 @@ class MainActivity : Activity(), BrowserSession.Events {
             addView(label(getString(R.string.app_name), 26f, bold = true).center(), LinearLayout.LayoutParams(-1, -2).apply {
                 topMargin = dp(10)
             })
-            startHint = label(L("Adresse oder Suchbegriff eingeben", "Enter an address or a search"), 16f, R.color.muted).center()
-            addView(startHint)
+            val searchPill = label(L("Adresse oder Suchbegriff eingeben", "Enter an address or a search"), 15f, R.color.muted).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                minHeight = dp(48)
+                minimumHeight = dp(48)
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                background = pressable(getColor(R.color.field), 14, getColor(R.color.line))
+                leadingIcon(R.drawable.ic_search, getColor(R.color.muted))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                isFocusable = true
+                setOnClickListener { focusAddress() }
+            }
+            addView(searchPill, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(18) })
+            startHint = label(L("Tippe oben, um eine Adresse oder Suche einzugeben", "Tap above to enter an address or search"), 14f, R.color.muted).center()
+            addView(startHint, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(12) })
             favourites = LinearLayout(this@MainActivity).apply { orientation = LinearLayout.VERTICAL }
             addView(favourites, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(20) })
             blockedTotal = label("", 13f, R.color.muted).center()
                 .leadingIcon(R.drawable.ic_shield).apply { fontFeatureSettings = "'tnum'" }
             addView(blockedTotal, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(20) })
         }
-        addView(content, FrameLayout.LayoutParams(-1, -2))
+        startPrivateBox = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(28), dp(36), dp(28), dp(36))
+            visibility = View.GONE
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_private)
+                imageTintList = ColorStateList.valueOf(getColor(R.color.private_ink))
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }, LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(label(L("Privater Tab", "Private tab"), 24f, bold = true).center(), LinearLayout.LayoutParams(-1, -2).apply {
+                topMargin = dp(14)
+            })
+            addView(
+                label(
+                    L(
+                        "Chronik, Cookies und Cache werden in diesem Tab nicht gespeichert.",
+                        "History, cookies, and cache are not saved in this tab.",
+                    ),
+                    15f,
+                    R.color.muted,
+                ).center(),
+                LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) },
+            )
+        }
+        container.addView(startNormalBox, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+        container.addView(startPrivateBox, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+        addView(container, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
     }
 
     private fun fillStartPage() {
+        val isPrivate = session.current.isPrivate
+        startPrivateBox.visibility = if (isPrivate) View.VISIBLE else View.GONE
+        startNormalBox.visibility = if (isPrivate) View.GONE else View.VISIBLE
+        if (isPrivate) return
         val library = session.library
-        val pages = startPageTiles(library.bookmarks, library.history, session.showsStartPageShortcuts, session.current.isPrivate)
+        val links = if (session.showsStartPageShortcuts) library.effectiveStartPageShortcuts() else emptyList()
         val total = NumberFormat.getIntegerInstance().format(session.blockedTotal)
         blockedTotal.text = blocker.status + "\n" + L("$total Werbung und Tracker blockiert", "$total ads and trackers blocked")
         favourites.removeAllViews()
-        startHint.visibility = if (pages.isEmpty()) View.VISIBLE else View.GONE
-        if (pages.isEmpty()) return
+        startHint.visibility = if (links.isEmpty()) View.VISIBLE else View.GONE
+        if (links.isEmpty()) return
+        val hasCustom = library.quickLinks != null
         val hasBookmarks = library.bookmarks.isNotEmpty()
         favourites.addView(
-            label(if (hasBookmarks) L("Favoriten", "Favourites") else L("Häufig besucht", "Frequently visited"), 17f, bold = true)
-                .leadingIcon(if (hasBookmarks) R.drawable.ic_star else R.drawable.ic_history, getColor(R.color.muted)),
+            label(
+                when {
+                    hasCustom -> L("Verknüpfungen", "Shortcuts")
+                    hasBookmarks -> L("Favoriten", "Favourites")
+                    else -> L("Häufig besucht", "Frequently visited")
+                },
+                17f,
+                bold = true,
+            ).leadingIcon(if (hasCustom || hasBookmarks) R.drawable.ic_star else R.drawable.ic_history, getColor(R.color.muted)),
             LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(12); marginStart = dp(4) },
         )
-        for (row in pages.chunked(4)) {
+        val columns = if (isTablet()) 6 else 4
+        val indexed = links.withIndex().toList()
+        for (row in indexed.chunked(columns)) {
             val line = LinearLayout(this)
-            for (page in row) line.addView(tile(page), LinearLayout.LayoutParams(0, -2, 1f))
-            repeat(4 - row.size) { line.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f)) }
+            for ((index, link) in row) line.addView(tile(link.page, index, links.size), LinearLayout.LayoutParams(0, -2, 1f))
+            repeat(columns - row.size) { line.addView(View(this), LinearLayout.LayoutParams(0, 0, 1f)) }
             favourites.addView(line, LinearLayout.LayoutParams(-1, -2).apply { bottomMargin = dp(8) })
         }
     }
@@ -613,23 +923,37 @@ class MainActivity : Activity(), BrowserSession.Events {
     private fun tileColour(host: String) =
         Color.HSVToColor(floatArrayOf((host.sumOf { it.code } % 360).toFloat(), 0.55f, 0.7f))
 
+    private fun cachedSiteIcon(url: String?, host: String): Pair<Bitmap?, Boolean> {
+        var icon = iconCache.get(url)
+        if (icon == null) {
+            val file = session.iconFile(host)
+            if (file.exists()) {
+                icon = android.graphics.BitmapFactory.decodeFile(file.path)
+                if (icon != null && url != null) iconCache.put(url, icon)
+            }
+        }
+        val dark = icon != null && iconCache.isDark(url)
+        return icon to dark
+    }
+
     /** The site's own icon when one was seen, else its first letter on its colour: tiles, lists and suggestions. */
-    private fun siteBadge(host: String, size: Int): View {
-        val icon = session.iconFile(host).takeIf { it.exists() }?.let { android.graphics.BitmapFactory.decodeFile(it.path) }
+    private fun siteBadge(host: String, size: Int, url: String? = null): View {
+        val (icon, dark) = cachedSiteIcon(url, host)
         val radius = size / 4
+        val backdrop = if (isNightMode() && dark) Color.rgb(0xE8, 0xEE, 0xEA) else getColor(R.color.field)
         return (if (icon != null) ImageView(this).apply {
             setImageBitmap(icon)
             scaleType = ImageView.ScaleType.FIT_CENTER
             val inset = dp(size) / 5
             setPadding(inset, inset, inset, inset)
-            background = rounded(getColor(R.color.field), radius)
+            background = rounded(backdrop, radius)
         } else label(host.take(1).uppercase(), size * 0.4f, bold = true).center().apply {
             setTextColor(Color.WHITE)
             background = rounded(tileColour(host), radius)
         }).apply { importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO }
     }
 
-    private fun tile(page: Page): View {
+    private fun tile(page: Page, index: Int, totalCount: Int): View {
         val url = BrowserPolicy.webUrl(page.url)
         val host = url?.host?.removePrefix("www.") ?: page.url
         val title = page.title.ifBlank { host }
@@ -640,7 +964,7 @@ class MainActivity : Activity(), BrowserSession.Events {
             background = pressable(Color.TRANSPARENT, 12)
             contentDescription = title
             isFocusable = true
-            addView(siteBadge(host, 56), LinearLayout.LayoutParams(dp(56), dp(56)))
+            addView(siteBadge(host, 56, page.url), LinearLayout.LayoutParams(dp(56), dp(56)))
             addView(label(title, 12f).center().apply {
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.END
@@ -650,7 +974,337 @@ class MainActivity : Activity(), BrowserSession.Events {
                 clearNotice()
                 url?.let(session::open)
             }
+            setOnLongClickListener { view ->
+                PopupMenu(this@MainActivity, view).apply {
+                    menu.add(0, 1, 0, L("Entfernen", "Remove"))
+                    if (index > 0) menu.add(0, 2, 1, L("Nach links", "Move left"))
+                    if (index < totalCount - 1) menu.add(0, 3, 2, L("Nach rechts", "Move right"))
+                    menu.add(0, 4, 3, L("Verknüpfungen verwalten …", "Manage shortcuts …"))
+                    setOnMenuItemClickListener { item ->
+                        when (item.itemId) {
+                            1 -> {
+                                session.library.removeQuickLinkAt(index)
+                                fillStartPage()
+                            }
+                            2 -> {
+                                session.library.moveQuickLink(index, index - 1)
+                                fillStartPage()
+                            }
+                            3 -> {
+                                session.library.moveQuickLink(index, index + 1)
+                                fillStartPage()
+                            }
+                            4 -> showStartPageShortcutsDialog()
+                        }
+                        true
+                    }
+                }.show()
+                true
+            }
         }
+    }
+
+    private fun showStartPageShortcutsDialog() {
+        val content = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+        }
+        lateinit var fill: () -> Unit
+        fill = {
+            content.removeAllViews()
+            val links = session.library.effectiveStartPageShortcuts()
+            if (links.isEmpty()) {
+                content.addView(label(L("Keine Verknüpfungen vorhanden.", "No shortcuts yet."), 15f, R.color.muted).apply {
+                    setPadding(dp(8), dp(12), dp(8), dp(12))
+                })
+            } else {
+                links.forEachIndexed { index, link ->
+                    val host = BrowserPolicy.webUrl(link.page.url)?.host?.removePrefix("www.") ?: link.page.url
+                    content.addView(LinearLayout(this).apply {
+                        gravity = Gravity.CENTER_VERTICAL
+                        minimumHeight = dp(56)
+                        setPadding(dp(4), dp(4), dp(4), dp(4))
+                        addView(siteBadge(host, 36, link.page.url), LinearLayout.LayoutParams(dp(36), dp(36)).apply { marginEnd = dp(12) })
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.VERTICAL
+                            addView(label(link.page.title.ifBlank { host }, 15f).apply {
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            })
+                            addView(label(host, 12f, R.color.muted).apply {
+                                maxLines = 1
+                                ellipsize = TextUtils.TruncateAt.END
+                            })
+                        }, LinearLayout.LayoutParams(0, -2, 1f))
+                        if (index > 0) {
+                            addView(icon(R.drawable.ic_up, L("Nach oben", "Move up")) {
+                                session.library.moveQuickLink(index, index - 1)
+                                fillStartPage()
+                                fill()
+                            }, barItem)
+                        }
+                        if (index < links.lastIndex) {
+                            addView(icon(R.drawable.ic_down, L("Nach unten", "Move down")) {
+                                session.library.moveQuickLink(index, index + 1)
+                                fillStartPage()
+                                fill()
+                            }, barItem)
+                        }
+                        addView(icon(R.drawable.ic_close, L("Entfernen", "Remove")) {
+                            session.library.removeQuickLinkAt(index)
+                            fillStartPage()
+                            fill()
+                        }, barItem)
+                    })
+                }
+            }
+        }
+        fill()
+        AlertDialog.Builder(this)
+            .setTitle(L("Startseiten-Verknüpfungen", "Start page shortcuts"))
+            .setView(ScrollView(this).apply { addView(content) })
+            .setPositiveButton(L("Fertig", "Done"), null)
+            .setNeutralButton(L("Hinzufügen …", "Add …")) { _, _ -> promptAddStartPageShortcut() }
+            .setNegativeButton(L("Zurücksetzen", "Reset")) { _, _ ->
+                session.library.resetQuickLinks()
+                fillStartPage()
+                notice(L("Verknüpfungen zurückgesetzt", "Shortcuts reset"))
+            }
+            .show()
+    }
+
+    private fun promptAddStartPageShortcut() {
+        val urlInput = EditText(this).apply {
+            hint = "https://example.com"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+        }
+        val titleInput = EditText(this).apply {
+            hint = L("Titel (optional)", "Title (optional)")
+            setSingleLine(true)
+        }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(8), dp(20), 0)
+            addView(urlInput)
+            addView(titleInput)
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setTitle(L("Verknüpfung hinzufügen", "Add shortcut"))
+            .setView(box)
+            .setNegativeButton(L("Abbrechen", "Cancel"), null)
+            .setPositiveButton(L("Hinzufügen", "Add"), null)
+            .show()
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener {
+            val rawUrl = urlInput.text.toString().trim()
+            if (normalizeQuickLinkUrl(rawUrl) == null) {
+                urlInput.error = L("Ungültige Webadresse", "Invalid web address")
+                return@setOnClickListener
+            }
+            session.library.addQuickLink(rawUrl, titleInput.text.toString().trim().ifEmpty { null })
+            fillStartPage()
+            dialog.dismiss()
+            showStartPageShortcutsDialog()
+        }
+    }
+
+    private fun makeErrorOverlay(): View = ScrollView(this).apply {
+        setBackgroundColor(getColor(R.color.surface))
+        isFillViewport = true
+        isClickable = true
+        visibility = View.GONE
+        val box = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(28), dp(32), dp(28), dp(32))
+            errorIcon = ImageView(this@MainActivity).apply {
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+            }
+            addView(errorIcon, LinearLayout.LayoutParams(dp(48), dp(48)))
+            errorTitle = label("", 22f, bold = true).center()
+            addView(errorTitle, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
+            errorHost = label("", 14f, R.color.muted).center().apply {
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            }
+            addView(errorHost, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(6) })
+            errorDesc = label("", 15f, R.color.muted).center()
+            addView(errorDesc, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+            errorPrimaryBtn = actionLabel(L("Erneut laden", "Reload"), primary = true) {
+                val tab = session.current
+                val failedUrl = tab.pageFailure?.url
+                session.clearPageFailure(tab)
+                if (tab.address != null) session.reload()
+                else failedUrl?.let(BrowserPolicy::webUrl)?.let(session::open)
+            }
+            addView(errorPrimaryBtn, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(20) })
+            errorSecondaryRow = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER
+            }
+            addView(errorSecondaryRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        }
+        addView(box, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
+    }
+
+    private fun updateErrorOverlay() {
+        val tab = session.current
+        val failure = tab.pageFailure
+        if (failure == null) {
+            errorOverlay.visibility = View.GONE
+            return
+        }
+        errorOverlay.visibility = View.VISIBLE
+        val host = BrowserPolicy.webUrl(failure.url)?.host?.removePrefix("www.") ?: failure.url
+        errorHost.text = host
+        val iconRes: Int
+        val tintRes: Int
+        val title: String
+        val desc: String
+        when (failure.reason) {
+            PageFailure.Reason.OFFLINE -> {
+                iconRes = R.drawable.ic_globe
+                tintRes = R.color.muted
+                title = L("Keine Internetverbindung", "No internet connection")
+                desc = L("Die Seite konnte nicht geladen werden. Sobald wieder eine Verbindung besteht, wird automatisch neu geladen.",
+                    "The page could not be loaded. It will reload automatically once you are back online.")
+            }
+            PageFailure.Reason.HOST_NOT_FOUND -> {
+                iconRes = R.drawable.ic_search
+                tintRes = R.color.muted
+                title = L("Seite nicht gefunden", "Site not found")
+                desc = L("Die Adresse konnte nicht aufgelöst werden. Prüfe die Schreibweise oder versuche es später erneut.",
+                    "The address could not be resolved. Check the spelling or try again later.")
+            }
+            PageFailure.Reason.TIMEOUT -> {
+                iconRes = R.drawable.ic_refresh
+                tintRes = R.color.muted
+                title = L("Zeitüberschreitung", "Connection timed out")
+                desc = L("Der Server hat zu lange nicht geantwortet.", "The server took too long to respond.")
+            }
+            PageFailure.Reason.CERTIFICATE -> {
+                iconRes = R.drawable.ic_shield
+                tintRes = R.color.danger
+                title = L("Verbindung nicht sicher", "Connection not secure")
+                desc = L("Das Sicherheitszertifikat dieser Website ist ungültig oder nicht vertrauenswürdig.",
+                    "This site's security certificate is invalid or untrusted.")
+            }
+            PageFailure.Reason.CRASHED -> {
+                iconRes = R.drawable.ic_close
+                tintRes = R.color.danger
+                title = L("Tab abgestürzt", "Tab crashed")
+                desc = L("Der Webprozess dieses Tabs wurde unerwartet beendet.", "The web process for this tab ended unexpectedly.")
+            }
+        }
+        errorIcon.setImageResource(iconRes)
+        errorIcon.imageTintList = ColorStateList.valueOf(getColor(tintRes))
+        errorTitle.text = title
+        errorDesc.text = desc
+        errorSecondaryRow.removeAllViews()
+        fun addSecondary(label: String, action: () -> Unit) {
+            errorSecondaryRow.addView(
+                actionLabel(label, primary = false, action = action),
+                LinearLayout.LayoutParams(-2, -2).apply { setMargins(dp(6), 0, dp(6), 0) },
+            )
+        }
+        if (failure.reason == PageFailure.Reason.CERTIFICATE) {
+            addSecondary(L("Zertifikatsdetails", "Certificate details")) {
+                showSiteConnection(failedNavigation = true)
+            }
+        }
+        if (failure.reason == PageFailure.Reason.HOST_NOT_FOUND) {
+            addSecondary(L("Im Webarchiv suchen", "Search Web Archive")) {
+                BrowserPolicy.webUrl("https://web.archive.org/web/*/${failure.url}")?.let { archive ->
+                    session.clearPageFailure(tab)
+                    session.open(archive)
+                }
+            }
+        }
+        if (session.canDismissPageFailure(tab)) {
+            addSecondary(L("Zurück", "Back")) {
+                session.clearPageFailure(tab)
+            }
+        }
+    }
+
+    private fun updateSplitFocusBars() {
+        val activeSplit = isTablet() && session.splitTab != null
+        primaryFocusBar.visibility = if (activeSplit && !splitFocused) View.VISIBLE else View.GONE
+        splitFocusBar.visibility = if (activeSplit && splitFocused) View.VISIBLE else View.GONE
+    }
+
+    private fun syncWebHosts(active: WebView) {
+        val split = if (isTablet()) session.splitTab else null
+        val splitView = split?.webView
+        if (split != null && splitView != null && splitView !== active) {
+            if (active.parent !== webHost) {
+                (active.parent as? ViewGroup)?.removeView(active)
+                webHost.addView(active, fillFrame)
+            }
+            for (i in 0 until webHost.childCount) {
+                val child = webHost.getChildAt(i)
+                child.visibility = if (child === active) View.VISIBLE else View.GONE
+            }
+            if (splitView.parent !== splitWebHost) {
+                (splitView.parent as? ViewGroup)?.removeView(splitView)
+                while (splitWebHost.childCount > 0) {
+                    val old = splitWebHost.getChildAt(0)
+                    splitWebHost.removeViewAt(0)
+                    if (old.parent == null) {
+                        old.visibility = View.GONE
+                        webHost.addView(old, fillFrame)
+                    }
+                }
+                splitWebHost.addView(splitView, fillFrame)
+            }
+            splitView.visibility = View.VISIBLE
+            splitDivider.visibility = View.VISIBLE
+            splitPane.visibility = View.VISIBLE
+            updateSplitFocusBars()
+        } else {
+            splitFocused = false
+            while (splitWebHost.childCount > 0) {
+                val child = splitWebHost.getChildAt(0)
+                splitWebHost.removeViewAt(0)
+                child.visibility = View.GONE
+                webHost.addView(child, fillFrame)
+            }
+            splitDivider.visibility = View.GONE
+            splitPane.visibility = View.GONE
+            updateSplitFocusBars()
+            if (active.parent !== webHost) {
+                (active.parent as? ViewGroup)?.removeView(active)
+                webHost.addView(active, fillFrame)
+            }
+            for (i in 0 until webHost.childCount) {
+                val child = webHost.getChildAt(i)
+                child.visibility = if (child === active) View.VISIBLE else View.GONE
+            }
+        }
+    }
+
+    private fun updateDownloadProgressButton() {
+        main.removeCallbacks(downloadProgressTick)
+        val fraction = session.downloads.activeProgress()
+        if (fraction == null) {
+            downloadProgressButton.visibility = View.GONE
+            return
+        }
+        val pct = (fraction * 100f).toInt().coerceIn(0, 100)
+        downloadProgressButton.text = "$pct%"
+        downloadProgressButton.contentDescription = L("Downloads · $pct %", "Downloads · $pct%")
+        downloadProgressButton.visibility = View.VISIBLE
+        main.postDelayed(downloadProgressTick, 400L)
+    }
+
+    private fun renderChrome() {
+        pageChanged()
+    }
+
+    private fun openAddress(url: String) {
+        clearNotice()
+        closeFindBar()
+        BrowserPolicy.webUrl(url)?.let(session::open)
     }
 
     private fun makeNotice() = LinearLayout(this).apply {
@@ -781,17 +1435,16 @@ class MainActivity : Activity(), BrowserSession.Events {
                 else "${activeOrdinal + 1}/$count"
             }
         }
-        if (active.parent !== webHost) {
-            webHost.removeAllViews()
-            (active.parent as? ViewGroup)?.removeView(active)
-            webHost.addView(active, fillFrame)
-        }
+        syncWebHosts(active)
         // A popup starts without an address (about:blank, a form posted into it) and must stay visible.
-        emptyPage.visibility = if (session.current.address == null && session.current.opener == null) View.VISIBLE else View.GONE
+        emptyPage.visibility = if (session.current.address == null && session.current.opener == null && session.current.pageFailure == null) View.VISIBLE else View.GONE
         if (session.current.address == null) fillStartPage()
         if (session.current.address == null) closeFindBar()
+        updateErrorOverlay()
+        hoverLinkChanged(session.current.hoverLink)
+        updateDownloadProgressButton()
         if (!address.hasFocus() && address.text.toString() != shownAddress()) address.setText(shownAddress())
-        back.isEnabled = active.canGoBack()
+        back.isEnabled = active.canGoBack() || session.canDismissPageFailure(session.current)
         forward.isEnabled = active.canGoForward()
         back.alpha = if (back.isEnabled) 1f else 0.38f
         forward.alpha = if (forward.isEnabled) 1f else 0.38f
@@ -802,6 +1455,25 @@ class MainActivity : Activity(), BrowserSession.Events {
         tabSwitcher.contentDescription = L("Tabübersicht · $count offen", "Tab overview · $count open")
         updateAddressControls()
         if (privacyChanged && !private) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+    }
+
+    override fun tabDisposed(view: WebView) {
+        if (isDestroyed) return
+        (view.parent as? ViewGroup)?.removeView(view)
+        if (findingView === view) {
+            findingView?.setFindListener(null)
+            findingView = null
+        }
+    }
+
+    override fun hoverLinkChanged(url: String) {
+        if (isDestroyed || !::hoverPill.isInitialized) return
+        if (url.isBlank()) {
+            hoverPill.visibility = View.GONE
+        } else {
+            hoverPill.text = url
+            hoverPill.visibility = View.VISIBLE
+        }
     }
 
     override fun notice(text: String, destination: HttpUrl?, lasting: Boolean) {
@@ -887,6 +1559,12 @@ class MainActivity : Activity(), BrowserSession.Events {
             if (cleaned != null) {
                 add(Triple(L("In neuem Tab öffnen", "Open in new tab"), R.drawable.ic_add) { session.openInNewTab(cleaned, inBackground = false) })
                 add(Triple(L("Im Hintergrund öffnen", "Open in background"), R.drawable.ic_tabs) { session.openInNewTab(cleaned, inBackground = true) })
+                if (session.supportsPrivate) {
+                    add(Triple(L("In privatem Tab öffnen", "Open in private tab"), R.drawable.ic_private) {
+                        session.newPrivateTab()
+                        session.open(cleaned)
+                    })
+                }
                 add(Triple(L("Link kopieren", "Copy link"), R.drawable.ic_copy) {
                     getSystemService(ClipboardManager::class.java)
                         ?.setPrimaryClip(ClipData.newPlainText("URL", cleaned.toString()))
@@ -996,7 +1674,11 @@ class MainActivity : Activity(), BrowserSession.Events {
         val origin = WebsiteOrigin.from(session.current.address)
         val showConnection = !editing && origin != null
         siteConnectionButton.visibility = if (showConnection) View.VISIBLE else View.GONE
-        siteConnectionButton.setImageResource(if (session.current.isPrivate) R.drawable.ic_private else R.drawable.ic_globe)
+        siteConnectionButton.setImageResource(when {
+            session.current.isPrivate -> R.drawable.ic_private
+            origin?.usesHttps == false -> R.drawable.ic_globe
+            else -> R.drawable.ic_shield
+        })
         siteConnectionButton.imageTintList = ColorStateList.valueOf(getColor(when {
             origin?.usesHttps == false -> R.color.danger
             session.current.isPrivate -> R.color.private_ink
@@ -1436,7 +2118,13 @@ class MainActivity : Activity(), BrowserSession.Events {
                 menu.add(0, 11, 0, if (marked) L("Lesezeichen entfernen", "Remove bookmark")
                     else L("Lesezeichen hinzufügen", "Add bookmark")).symbol(if (marked) R.drawable.ic_star_filled else R.drawable.ic_star)
                 menu.add(0, 7, 0, L("Seite teilen", "Share page")).symbol(R.drawable.ic_share)
+                menu.add(0, 82, 0, L("Bereinigten Link kopieren", "Copy clean link")).symbol(R.drawable.ic_copy)
+                menu.add(0, 83, 0, L("Als PDF speichern …", "Save as PDF …")).symbol(R.drawable.ic_download)
                 menu.add(0, 28, 0, L("Drucken …", "Print …")).symbol(R.drawable.ic_reader)
+                menu.add(0, 84, 0, L("Tab wach halten", "Keep tab awake")).symbol(R.drawable.ic_eye).apply {
+                    isCheckable = true
+                    isChecked = session.current.keepsAwake
+                }
                 if (shortcutPage != null) menu.add(0, 29, 0, L("Zum Startbildschirm hinzufügen", "Add to Home screen")).symbol(R.drawable.ic_add)
                 menu.add(0, 8, 0, L("Auf der Seite suchen", "Find on page")).symbol(R.drawable.ic_search)
                 menu.add(0, 20, 0, L("Lesemodus", "Reader mode")).symbol(R.drawable.ic_reader)
@@ -1493,56 +2181,14 @@ class MainActivity : Activity(), BrowserSession.Events {
                     add(0, 23, 0, L("Seite sperren …", "Block this site …")).symbol(R.drawable.ic_close, getColor(R.color.danger))
                 }
             }
-            menu.add(0, 12, 0, L("Lesezeichen und Verlauf", "Bookmarks and history")).symbol(R.drawable.ic_book)
-            menu.add(0, 33, 0, L("Downloads", "Downloads")).symbol(R.drawable.ic_download)
-            if (session.supportsPrivate) menu.add(0, 19, 0, L("Neuer privater Tab", "New private tab")).symbol(R.drawable.ic_private)
-            menu.addSubMenu(0, 32, 0, L("Einstellungen", "Settings")).symbol(R.drawable.ic_settings).apply {
-                add(0, 76, 0, L("Browserprofile", "Browser Profiles") + " · " + session.profile.title).symbol(R.drawable.ic_tabs)
-                add(0, 16, 0, L("Suchmaschine: ", "Search engine: ") + session.searchSettings.selected.name).symbol(R.drawable.ic_search)
-                val isDefault = isDefaultBrowser()
-                add(0, 73, 0, if (isDefault) L("PouBrowser ist Standardbrowser", "PouBrowser is the default browser")
-                    else L("Als Standardbrowser festlegen …", "Set as default browser …"))
-                    .symbol(R.drawable.ic_globe).isEnabled = !isDefault
-                add(0, 6, 0, L("Seiten abdunkeln", "Darken pages")).symbol(R.drawable.ic_moon).apply {
-                    isCheckable = true
-                    isChecked = session.darkPages
-                }
-                add(0, 81, 0, L("Schnellzugriffe auf der Startseite anzeigen", "Show shortcuts on the start page"))
-                    .symbol(R.drawable.ic_star).apply {
-                        isCheckable = true
-                        isChecked = session.showsStartPageShortcuts
-                    }
-                add(0, 47, 0, L("Cookie-Banner ablehnen", "Reject cookie banners")).symbol(R.drawable.ic_shield).apply {
-                    isCheckable = true
-                    isChecked = session.rejectCookies
-                }
-                add(0, 48, 0, L("Nur HTTPS", "HTTPS only")).symbol(R.drawable.ic_private).apply {
-                    isCheckable = true
-                    isChecked = session.httpsOnly
-                }
-                if (supportsPip) add(0, 2, 0, L("Bild-in-Bild", "Picture in Picture")).symbol(R.drawable.ic_pip).apply {
-                    isCheckable = true
-                    isChecked = session.pipEnabled
-                }
-                add(blocker.status).isEnabled = false
-                add(0, 3, 0, L("Filterlisten aktualisieren", "Update filter lists")).symbol(R.drawable.ic_download)
-                add(0, 24, 0, L("Ausnahmen und Sperrliste", "Exceptions and block list")).symbol(R.drawable.ic_shield)
-                add(0, 75, 0, L("Website-Berechtigungen …", "Site permissions …")).symbol(R.drawable.ic_shield)
-                add(0, 26, 0, L("Synchronisierung", "Sync")).symbol(R.drawable.ic_refresh)
-                if (!session.current.isPrivate && session.current.opener == null) {
-                    add(0, 78, 0, L("Passwörter", "Passwords")).symbol(R.drawable.ic_private)
-                }
-                add(0, 80, 0, L("Passkeys …", "Passkeys …")).symbol(R.drawable.ic_private)
-                if (sync.folder != null && session.canShareTabs) {
-                    add(0, 77, 0, L("Tabs von anderen Geräten", "Tabs from other devices")).symbol(R.drawable.ic_tabs)
-                }
-                add(0, 34, 0, L("Lesezeichen importieren …", "Import bookmarks …")).symbol(R.drawable.ic_star)
-                add(0, 35, 0, L("Lesezeichen exportieren …", "Export bookmarks …")).symbol(R.drawable.ic_share)
-                    .isEnabled = session.library.bookmarks.isNotEmpty() || session.library.bookmarkCollection.folders.isNotEmpty()
-                add(0, 4, 0, L("Protokoll teilen", "Share log")).symbol(R.drawable.ic_share).isEnabled = session.log.isNotEmpty()
-                add(0, 74, 0, L("Tastenkürzel", "Keyboard shortcuts")).symbol(R.drawable.ic_book)
-                add(0, 10, 0, L("Lizenzen", "Licenses")).symbol(R.drawable.ic_reader)
+            menu.add(0, 12, 0, L("Lesezeichen", "Bookmarks")).symbol(R.drawable.ic_star)
+            if (session.canViewHistory) {
+                menu.add(0, 85, 0, L("Chronik", "History")).symbol(R.drawable.ic_history)
             }
+            menu.add(0, 33, 0, L("Downloads", "Downloads")).symbol(R.drawable.ic_download)
+            menu.add(0, 86, 0, L("Tab-Freigaben …", "Tab shares …")).symbol(R.drawable.ic_tabs)
+            if (session.supportsPrivate) menu.add(0, 19, 0, L("Neuer privater Tab", "New private tab")).symbol(R.drawable.ic_private)
+            menu.add(0, 32, 0, L("Einstellungen", "Settings")).symbol(R.drawable.ic_settings)
             setOnMenuItemClickListener {
                 when (it.itemId) {
                     1 -> session.toggleScripts()
@@ -1565,7 +2211,30 @@ class MainActivity : Activity(), BrowserSession.Events {
                         val added = session.library.toggleBookmark(page, session.current.title)
                         notice(if (added) L("Lesezeichen hinzugefügt", "Bookmark added") else L("Lesezeichen entfernt", "Bookmark removed"))
                     }
-                    12 -> showLibrary()
+                    12 -> showLibraryDialog(0)
+                    85 -> if (session.canViewHistory) showLibraryDialog(1)
+                    86 -> tabShares.show()
+                    32 -> showSettingsDialog()
+                    82 -> session.current.address?.let { page ->
+                        val cleaned = BrowserPolicy.cleanUrl(page).toString()
+                        if (BrowserSession.copyLocalLink(this@MainActivity, cleaned)) {
+                            notice(L("Bereinigter Link kopiert", "Clean link copied"))
+                        }
+                    }
+                    83 -> {
+                        val base = MediaDownloads.safeFileName(session.current.title.ifBlank { session.current.host ?: "Seite" })
+                        val fileName = if (base.endsWith(".pdf", ignoreCase = true)) base else "$base.pdf"
+                        val create = Intent(Intent.ACTION_CREATE_DOCUMENT)
+                            .addCategory(Intent.CATEGORY_OPENABLE)
+                            .setType("application/pdf")
+                            .putExtra(Intent.EXTRA_TITLE, fileName)
+                        pickDocument(create, PICK_PDF_EXPORT)
+                    }
+                    84 -> {
+                        session.current.keepsAwake = !session.current.keepsAwake
+                        notice(if (session.current.keepsAwake) L("Tab bleibt wach", "Tab stays awake")
+                            else L("Tab darf schlafen", "Tab can sleep"))
+                    }
                     13 -> session.changeZoom(10)
                     14 -> session.changeZoom(-10)
                     15 -> session.changeZoom(0)
@@ -1630,6 +2299,100 @@ class MainActivity : Activity(), BrowserSession.Events {
             }
             show()
         }
+    }
+
+    private fun showSettingsDialog() {
+        if (wiping || switchingProfile || isDestroyed) return
+        val app = application as PouBrowserApp
+        SettingsDialog(
+            activity = this,
+            session = session,
+            library = session.library,
+            profiles = app.profiles,
+            filterLists = blocker,
+            isDefaultBrowser = { isDefaultBrowser() },
+            onOpenDefaultBrowserSettings = { chooseDefaultBrowser() },
+            onOpenProfiles = { showBrowserProfiles() },
+            onOpenSearchEngine = { chooseSearchEngine() },
+            onOpenSync = { showSync() },
+            onOpenTabShares = { tabShares.show() },
+            onOpenSiteExceptions = { showSiteLists() },
+            onOpenPasswords = { passwordVault.show() },
+            onOpenPasskeys = { showPasskeys() },
+            onOpenDownloads = { openDownloads() },
+            onOpenStartPageShortcuts = { showStartPageShortcutsDialog() },
+            onShareLog = {
+                if (session.log.isNotEmpty()) {
+                    val share = Intent(Intent.ACTION_SEND).setType("text/plain")
+                        .putExtra(Intent.EXTRA_TEXT, session.log)
+                    startActivity(Intent.createChooser(share, L("PouBrowser-Protokoll", "PouBrowser log")))
+                }
+            },
+            onShowLicenses = { showLicenses() },
+            onClearAllData = { confirmWipe() },
+            onStateChanged = { renderChrome() },
+        ).show()
+    }
+
+    private fun showSiteProtection() {
+        if (wiping || switchingProfile || isDestroyed) return
+        SiteProtectionDialog(
+            activity = this,
+            session = session,
+            onOpenPermissions = {
+                session.editablePermissionOrigin()?.let(::showSitePermissions) ?: showPermissionOrigins()
+            },
+            onOpenSiteExceptions = ::showSiteLists,
+            onForgetSite = { host ->
+                BrowserPolicy.webUrl("https://$host")?.let(::confirmForget) ?: run {
+                    clearNotice()
+                    closeFindBar()
+                    iconCache.removeSite(host)
+                    session.forget(host)
+                }
+            },
+            onBlockSite = { host ->
+                BrowserPolicy.webUrl("https://$host")?.let(::confirmBlock) ?: blockSite(host)
+            },
+            onStateChanged = { renderChrome() },
+        ).show()
+    }
+
+    private fun showLibraryDialog(initialTab: Int) {
+        if (wiping || switchingProfile || isDestroyed) return
+        val tabIndex = if (initialTab == 1 && !session.canViewHistory) 0 else initialTab
+        LibraryDialog(
+            activity = this,
+            session = session,
+            library = session.library,
+            iconCache = iconCache,
+            onOpenUrl = { url -> openAddress(url) },
+            onImportBookmarksHtml = {
+                pickDocument(
+                    Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("*/*")
+                        .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("text/html", "application/octet-stream")),
+                    PICK_BOOKMARKS_IMPORT,
+                )
+            },
+            onImportChromiumBookmarks = {
+                pickDocument(
+                    Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("*/*")
+                        .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/json", "application/octet-stream")),
+                    PICK_BOOKMARKS_IMPORT,
+                )
+            },
+            onImportChromiumHistory = { pickHistory(session) },
+            onExportBookmarksHtml = {
+                pickDocument(
+                    Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                        .setType("text/html")
+                        .putExtra(Intent.EXTRA_TITLE, "bookmarks.html"),
+                    PICK_BOOKMARKS_EXPORT,
+                )
+            },
+        ).show(initialTab = tabIndex)
     }
 
     private fun showPasskeys() {
@@ -1852,10 +2615,20 @@ class MainActivity : Activity(), BrowserSession.Events {
         val source = session
         downloadsDialog = DownloadsDialog(this, source.downloads, source.current.isPrivate) { item ->
             session === source && !wiping && !switchingProfile && !isDestroyed && source.resumeDownload(item)
-        }.also { it.show() }
+        }.also { dialog ->
+            dialog.show(onPickFolder = {
+                val pick = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+                pickDocument(pick, PICK_DOWNLOAD_FOLDER)
+            })
+        }
     }
 
     private fun showDownloadResult(item: MediaDownloads.Item) {
+        updateDownloadProgressButton()
         if (item.isPrivate != session.current.isPrivate || wiping || isDestroyed) return
         val text = when (item.state) {
             DownloadState.COMPLETE -> L("Download gespeichert: ${item.name}", "Download saved: ${item.name}")
@@ -2191,6 +2964,26 @@ class MainActivity : Activity(), BrowserSession.Events {
         if (requestCode == PICK_BOOKMARKS_IMPORT && resultCode == RESULT_OK && tree != null) importBookmarks(tree)
         if (requestCode == PICK_BOOKMARKS_EXPORT && resultCode == RESULT_OK && tree != null) exportBookmarks(tree)
         if (requestCode == PICK_SYNC_FOLDER && resultCode == RESULT_OK && tree != null) sync.choose(tree) { if (!isDestroyed) showSync() }
+        if (requestCode == PICK_DOWNLOAD_FOLDER && resultCode == RESULT_OK && tree != null) {
+            val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+            runCatching { contentResolver.takePersistableUriPermission(tree, flags) }
+            session.downloads.chooseFolder(tree)
+            notice(L("Download-Ordner gespeichert", "Download folder saved"))
+        }
+        if (requestCode == PICK_TAB_SHARE_IMPORT && resultCode == RESULT_OK && tree != null) tabShares.handleImportUri(tree)
+        if (requestCode == PICK_TAB_SHARE_EXPORT && resultCode == RESULT_OK && tree != null) tabShares.handleExportUri(tree)
+        if (requestCode == PICK_PDF_EXPORT && resultCode == RESULT_OK && tree != null) {
+            val title = session.current.title.ifBlank { session.current.host ?: "PouBrowser" }
+            PagePdfExporter.export(this, session.activeView, title, tree) { ok ->
+                if (isDestroyed) return@export
+                Toast.makeText(
+                    this,
+                    if (ok) L("Als PDF gespeichert", "Saved as PDF")
+                    else L("PDF konnte nicht gespeichert werden", "Could not save PDF"),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
     }
 
     private fun chooseSearchEngine() {
@@ -2208,6 +3001,7 @@ class MainActivity : Activity(), BrowserSession.Events {
             .setPositiveButton(L("Vergessen", "Forget")) { _, _ ->
                 clearNotice()
                 closeFindBar()
+                iconCache.removeSite(site)
                 session.forget(site)
             }
             .show()
@@ -2522,6 +3316,7 @@ class MainActivity : Activity(), BrowserSession.Events {
                 clearNotice()
                 closeFindBar()
                 passwordVault.invalidate()
+                iconCache.clearAll()
                 wiping = true
                 browser.isEnabled = false
                 browser.visibility = View.GONE
@@ -2747,8 +3542,9 @@ class MainActivity : Activity(), BrowserSession.Events {
                 }
             }
             BrowserAction.BOOKMARKS, BrowserAction.HISTORY -> {
+                if (action == BrowserAction.HISTORY && !session.canViewHistory) return false
                 closeOverview()
-                showLibrary(history = action == BrowserAction.HISTORY)
+                showLibraryDialog(if (action == BrowserAction.HISTORY) 1 else 0)
             }
             BrowserAction.DOWNLOADS -> openDownloads()
             BrowserAction.PRINT -> if (tab.committed != null) printPage()
@@ -2803,6 +3599,15 @@ class MainActivity : Activity(), BrowserSession.Events {
         super.onStart()
         browserStarted = true
         session.downloads.onFinished = downloadFinished
+        updateDownloadProgressButton()
+        networkReconnect.start {
+            if (isDestroyed || wiping || switchingProfile) return@start
+            val tab = session.current
+            if (tab.pageFailure?.retryOnReconnect == true) {
+                session.clearPageFailure(tab)
+                session.reload()
+            }
+        }
         sync.run()   // other devices may have written while the app was away
     }
 
@@ -2818,9 +3623,15 @@ class MainActivity : Activity(), BrowserSession.Events {
 
     override fun onStop() {
         browserStarted = false
+        networkReconnect.stop()
+        main.removeCallbacks(downloadProgressTick)
         sitePermissionDialog?.dismiss()
         if (session.downloads.onFinished === downloadFinished) session.downloads.onFinished = null
-        if (!wiping) session.save()
+        if (!wiping) {
+            session.flushPendingSave()
+            session.save()
+        }
+        session.discardSpareWebView()
         super.onStop()
     }
 
@@ -2882,6 +3693,7 @@ class MainActivity : Activity(), BrowserSession.Events {
         answer?.invoke(false)
         downloadsDialog?.dismiss()
         downloadsDialog = null
+        if (::tabShares.isInitialized) tabShares.dismiss()
         MediaService.player = null
         MediaService.update(this)
         main.removeCallbacksAndMessages(null)
@@ -2905,6 +3717,10 @@ class MainActivity : Activity(), BrowserSession.Events {
         const val SITE_PERMISSION = 45
         const val CHOOSE_DEFAULT_BROWSER = 46
         const val PICK_HISTORY_IMPORT = 47
+        const val PICK_DOWNLOAD_FOLDER = 48
+        const val PICK_TAB_SHARE_IMPORT = 49
+        const val PICK_TAB_SHARE_EXPORT = 50
+        const val PICK_PDF_EXPORT = 51
         const val HISTORY_PICK_PROFILE = "historyPickProfile"
     }
 }

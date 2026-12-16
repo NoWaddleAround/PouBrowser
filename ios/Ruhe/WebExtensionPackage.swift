@@ -4,18 +4,12 @@ import WebKit
 enum WebExtensionPackage {
     enum ValidationError: LocalizedError {
         case unsupportedFile, unsafeEntry, tooLarge, tooManyEntries, missingManifest, invalidArchive, unsupportedManifest, manifestChanged
-        #if os(macOS)
         case invalidCRX, signerChanged, storeIdentityMismatch, storeProofMissing
-        #endif
 
         var errorDescription: String? {
             switch self {
             case .unsupportedFile:
-                #if os(macOS)
                 L("Wähle einen Erweiterungsordner, eine ZIP- oder eine CRX3-Datei.", "Choose an extension folder, ZIP or CRX3 file.")
-                #else
-                L("Wähle einen Erweiterungsordner oder eine ZIP-Datei.", "Choose an extension folder or a ZIP file.")
-                #endif
             case .unsafeEntry: L("Das Paket enthält einen Dateilink oder einen unzulässigen Dateityp.", "The package contains a file link or an unsupported file type.")
             case .tooLarge: L("Das Paket überschreitet die Grenze von 128 MiB oder das Manifest die Grenze von 2 MiB.", "The package exceeds 128 MiB or its manifest exceeds 2 MiB.")
             case .tooManyEntries: L("Das Paket enthält zu viele Dateien oder Ordnerebenen.", "The package contains too many files or folder levels.")
@@ -24,7 +18,6 @@ enum WebExtensionPackage {
                                     "The ZIP file is damaged or uses an unsupported format.")
             case .unsupportedManifest: L("PouBrowser unterstützt Manifest-Version 2 und 3.", "PouBrowser supports manifest versions 2 and 3.")
             case .manifestChanged: L("Das Manifest hat sich seit der Freigabe geändert.", "The manifest changed after approval.")
-            #if os(macOS)
             case .invalidCRX: L("Die CRX3-Datei oder ihre Signatur ist ungültig.", "The CRX3 file or its signature is invalid.")
             case .signerChanged: L("Das Update braucht denselben Signaturschlüssel wie die installierte Erweiterung.",
                                    "The update needs the same signing key as the installed extension.")
@@ -32,7 +25,6 @@ enum WebExtensionPackage {
                                            "The package belongs to a different Chrome Web Store listing.")
             case .storeProofMissing: L("Dem Paket fehlt die Signatur des Chrome Web Store.",
                                        "The package is missing the Chrome Web Store signature.")
-            #endif
             }
         }
     }
@@ -76,23 +68,17 @@ enum WebExtensionPackage {
     static func stage(_ source: URL, at destination: URL, updating installed: URL? = nil) throws -> Data? {
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-        #if os(macOS)
         let expectedSigner = try installed.flatMap { try signingIdentity(at: $0) }
-        #endif
         func copy(_ input: URL) throws -> Data? {
             let files = FileManager.default
             if try preflight(input) {
-                #if os(macOS)
                 guard expectedSigner == nil else { throw ValidationError.signerChanged }
-                #endif
                 try files.copyItem(at: input, to: destination)
                 do {
-                    #if os(macOS)
                     // Copying a folder can carry its source attributes. Only a verified CRX supplies a signer.
                     if removexattr(destination.path, signerAttribute, XATTR_NOFOLLOW) != 0, errno != ENOATTR {
                         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
                     }
-                    #endif
                     try validateFolder(destination)
                 } catch {
                     try? files.removeItem(at: destination)
@@ -103,14 +89,12 @@ enum WebExtensionPackage {
                 defer { try? files.removeItem(at: snapshot) }
                 try files.copyItem(at: input, to: snapshot)
                 guard try !preflight(snapshot) else { throw ValidationError.invalidArchive }
-                #if os(macOS)
                 if snapshot.pathExtension == "crx" {
                     let data = try Data(contentsOf: snapshot, options: .mappedIfSafe)
                     return try stageSigned(data, at: destination, storeItem: expectedSigner?.storeItem,
                                            expected: expectedSigner, updating: installed != nil)
                 }
                 guard expectedSigner == nil else { throw ValidationError.signerChanged }
-                #endif
                 try extract(snapshot, to: destination)
             }
             return nil
@@ -139,20 +123,14 @@ enum WebExtensionPackage {
             return true
         } else {
             let ext = url.pathExtension.lowercased()
-            #if os(macOS)
             guard ext == "zip" || ext == "crx" else { throw ValidationError.unsupportedFile }
-            #else
-            guard ext == "zip" else { throw ValidationError.unsupportedFile }
-            #endif
             guard try regularBytes(root) <= packageBytes else { throw ValidationError.tooLarge }
             let file = try FileHandle(forReadingFrom: url)
             defer { try? file.close() }
-            #if os(macOS)
             if ext == "crx" {
                 guard try file.read(upToCount: 8) == WebExtensionCRX.magic else { throw ValidationError.invalidCRX }
                 return false
             }
-            #endif
             guard try file.read(upToCount: 4) == Data([0x50, 0x4B, 0x03, 0x04]) else {
                 throw ValidationError.invalidArchive
             }
@@ -160,7 +138,6 @@ enum WebExtensionPackage {
         }
     }
 
-    #if os(macOS)
     private static let signerAttribute = "com.nowaddlearound.poubrowser.crx-signer"
     private struct SigningIdentity {
         let digest: Data
@@ -213,7 +190,6 @@ enum WebExtensionPackage {
         }
         return SigningIdentity(digest: digest, storeItem: item)
     }
-    #endif
 
     private static func extract(_ url: URL, to destination: URL) throws {
         try extract(Data(contentsOf: url, options: .mappedIfSafe), to: destination)

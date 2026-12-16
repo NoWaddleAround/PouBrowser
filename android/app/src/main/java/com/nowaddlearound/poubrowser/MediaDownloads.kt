@@ -3,6 +3,7 @@ package com.nowaddlearound.poubrowser
 import android.app.DownloadManager
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -12,7 +13,9 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import android.webkit.URLUtil
 import okhttp3.OkHttpClient
@@ -70,7 +73,27 @@ internal class MediaDownloads(private val context: Context, profile: BrowserProf
     private val history = profile.preferences(context, "downloadHistory")
     private val records = loadHistory()
     private val pending = mutableMapOf<Item, Pending>()
+    @Volatile var preferredFolderUri: Uri? = loadPreferredFolder()
+        private set
     var onFinished: ((Item) -> Unit)? = null
+
+    fun chooseFolder(uri: Uri) {
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching { context.contentResolver.takePersistableUriPermission(uri, flags) }
+        preferredFolderUri = uri
+        history.edit().putString(FOLDER_KEY, uri.toString()).apply()
+    }
+
+    fun resetFolder() {
+        preferredFolderUri = null
+        history.edit().remove(FOLDER_KEY).apply()
+    }
+
+    fun clearCompletedHistory() {
+        if (pruneCompletedHistory(records)) writeHistory()
+    }
+
+    fun activeProgress(): Float? = activeProgressOf(records)
 
     fun download(source: Source, fileName: String? = null, isPrivate: Boolean, allows: (HttpUrl) -> Boolean): Item? {
         val name = safeFileName(fileName ?: fileName(source.url.toString()))
@@ -182,6 +205,9 @@ internal class MediaDownloads(private val context: Context, profile: BrowserProf
             }
         }.start()
     }
+
+    private fun loadPreferredFolder(): Uri? =
+        history.getString(FOLDER_KEY, null)?.takeIf { it.isNotBlank() }?.let(Uri::parse)
 
     private fun loadHistory(): MutableList<Item> = runCatching {
         val rows = JSONArray(history.getString("completed", "[]"))
@@ -349,7 +375,42 @@ internal class MediaDownloads(private val context: Context, profile: BrowserProf
         }
     }
 
+    private fun saveToPreferredFolder(
+        folderUri: Uri,
+        name: String,
+        mime: String,
+        job: DownloadTransfer,
+        write: (OutputStream) -> Unit,
+    ): Published? {
+        val resolver = context.contentResolver
+        val docUri = runCatching {
+            val parentId = DocumentsContract.getTreeDocumentId(folderUri)
+            val parentUri = DocumentsContract.buildDocumentUriUsingTree(folderUri, parentId)
+            DocumentsContract.createDocument(resolver, parentUri, mime, name)
+        }.getOrNull() ?: return null
+        val output = runCatching { resolver.openOutputStream(docUri) }.getOrNull()
+        if (output == null) {
+            runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
+            return null
+        }
+        try {
+            output.use(write)
+            job.beginPublish()
+        } catch (error: Exception) {
+            runCatching { DocumentsContract.deleteDocument(resolver, docUri) }
+            throw error
+        }
+        val actualName = runCatching {
+            resolver.query(docUri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+                ?.use { if (it.moveToFirst()) it.getString(0) else null }
+        }.getOrNull() ?: name
+        return Published(safeFileName(actualName), DownloadFile(docUri.toString(), mime))
+    }
+
     private fun save(name: String, mime: String, isPrivate: Boolean, job: DownloadTransfer, write: (OutputStream) -> Unit): Published {
+        if (!isPrivate) {
+            preferredFolderUri?.let { saveToPreferredFolder(it, name, mime, job, write) }?.let { return it }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
             val values = ContentValues().apply {
@@ -404,6 +465,29 @@ internal class MediaDownloads(private val context: Context, profile: BrowserProf
 
     companion object {
         private const val PARTS = "download-parts"
+        private const val FOLDER_KEY = "downloadFolderUri"
+
+        internal fun activeProgressOf(items: List<Item>): Float? {
+            var sum = 0f
+            var count = 0
+            for (item in items) {
+                val fraction = when (item.state) {
+                    DownloadState.RUNNING -> {
+                        val p = item.transfer?.progress
+                        if (p != null && p.total > 0) (p.bytes.toFloat() / p.total.toFloat()).coerceIn(0f, 1f) else 0f
+                    }
+                    DownloadState.PROCESSING -> 0f
+                    DownloadState.PUBLISHING -> 1f
+                    else -> continue
+                }
+                sum += fraction
+                count++
+            }
+            return if (count == 0) null else (sum / count).coerceIn(0f, 1f)
+        }
+
+        internal fun pruneCompletedHistory(items: MutableList<Item>): Boolean =
+            items.removeAll { !it.isPrivate && it.state == DownloadState.COMPLETE }
 
         fun removeStalePartials(context: Context) {
             context.cacheDir.resolve(PARTS).listFiles { _, name -> name.startsWith("download-") && name.endsWith(".part") }

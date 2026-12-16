@@ -1,4 +1,3 @@
-#if os(macOS)
 import Foundation
 
 enum ChromeWebStore {
@@ -107,4 +106,3 @@ enum ChromeWebStore {
         }
     }
 }
-#endif

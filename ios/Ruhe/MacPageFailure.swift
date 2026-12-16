@@ -1,4 +1,3 @@
-#if os(macOS)
 import Foundation
 
 struct MacPageFailure: Equatable {
@@ -32,4 +31,3 @@ struct MacPageFailure: Equatable {
 
     var retryOnReconnect: Bool { reason == .offline && userMethod?.uppercased() == "GET" }
 }
-#endif

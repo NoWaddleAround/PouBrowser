@@ -146,11 +146,56 @@ class MediaDownloadsTest {
 
     @Test fun onlyBrowserDownloadFileReferencesAreRestored() {
         val good = DownloadFile("content://media/external_primary/downloads/42", "application/pdf")
+        val saf = DownloadFile(
+            "content://com.android.externalstorage.documents/tree/primary%3ADocuments/document/primary%3ADocuments%2FNotes.pdf",
+            "application/pdf",
+        )
         val records = JSONArray().put(good.encode().put("name", "Notes.pdf"))
             .put(JSONObject().put("name", "File").put("file", "content://contacts/people/1").put("mime", "text/plain"))
+            .put(saf.encode().put("name", "Notes.pdf"))
         val restored = DownloadFile.decode(records.getJSONObject(0))
         assertEquals(good, restored)
         assertNull(DownloadFile.decode(records.getJSONObject(1)))
+        assertEquals(saf, DownloadFile.decode(records.getJSONObject(2)))
         assertNull(DownloadFile.decode(JSONObject().put("file", "content://media/external/downloads/42?caller_is_syncadapter=true").put("mime", "text/plain")))
+    }
+
+    @Test fun clearCompletedHistoryRemovesOnlyFinishedNonPrivateItems() {
+        val running = MediaDownloads.Item("active.bin", isPrivate = false, transfer = DownloadTransfer())
+        val pausedTransfer = DownloadTransfer().apply {
+            pausable(true)
+            progress = DownloadProgress(10, 100)
+            pause()
+            finish(success = false, resumable = true)
+        }
+        val paused = MediaDownloads.Item("paused.bin", isPrivate = false, transfer = pausedTransfer)
+        val failedTransfer = DownloadTransfer().apply { finish(success = false) }
+        val failed = MediaDownloads.Item("failed.bin", isPrivate = false, transfer = failedTransfer)
+        val done = MediaDownloads.Item("done.pdf", isPrivate = false, file = DownloadFile("content://media/external_primary/downloads/1", "application/pdf"))
+        val privateDone = MediaDownloads.Item("secret.pdf", isPrivate = true, file = DownloadFile("content://media/external_primary/downloads/2", "application/pdf"))
+        val items = mutableListOf(running, paused, failed, done, privateDone)
+
+        assertTrue(MediaDownloads.pruneCompletedHistory(items))
+        assertEquals(listOf(running, paused, failed, privateDone), items)
+        assertFalse(MediaDownloads.pruneCompletedHistory(items))
+    }
+
+    @Test fun activeProgressAveragesOnlyActiveTransfers() {
+        val done = MediaDownloads.Item("done.pdf", isPrivate = false)
+        val failed = MediaDownloads.Item("failed.bin", isPrivate = false, transfer = DownloadTransfer().apply { finish(success = false) })
+        assertNull(MediaDownloads.activeProgressOf(emptyList()))
+        assertNull(MediaDownloads.activeProgressOf(listOf(done, failed)))
+
+        val half = DownloadTransfer().apply { progress = DownloadProgress(50, 100) }
+        val quarter = DownloadTransfer().apply { progress = DownloadProgress(25, 100) }
+        val publishing = DownloadTransfer().apply { beginPublish() }
+        val items = listOf(
+            MediaDownloads.Item("a.bin", isPrivate = false, transfer = half),
+            MediaDownloads.Item("b.bin", isPrivate = false, transfer = quarter),
+            MediaDownloads.Item("c.bin", isPrivate = false, transfer = publishing),
+            done,
+            failed,
+        )
+        assertEquals((0.5f + 0.25f + 1.0f) / 3f, MediaDownloads.activeProgressOf(items)!!, 0.0001f)
     }
 }

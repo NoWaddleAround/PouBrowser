@@ -1,9 +1,21 @@
 package com.nowaddlearound.poubrowser
 
+import android.os.Bundle
 import okhttp3.HttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.UUID
+
+internal enum class StartupMode(val stored: String) {
+    PREVIOUS("previous"),
+    START_PAGE("startPage"),
+    ADDRESS("address");
+
+    companion object {
+        fun fromStored(value: String?): StartupMode =
+            entries.firstOrNull { it.stored == value } ?: PREVIOUS
+    }
+}
 
 internal data class SavedTabs(val tabs: String, val groups: String, val current: Int) {
     companion object {
@@ -51,7 +63,10 @@ internal data class ClosedTab(
     var group: TabGroup?,
     val pinnedIndex: Int?,
     val closedAt: Long? = null,
-)
+) {
+    /** In-memory navigation state for instant reopen; never serialized. */
+    var navigationState: Bundle? = null
+}
 
 internal class ClosedTabs(raw: String?) {
     private val entries = ArrayDeque<ClosedTab>()
@@ -80,11 +95,19 @@ internal class ClosedTabs(raw: String?) {
 
     val latest: List<ClosedTab> get() = entries.reversed()
 
-    fun record(tab: BrowserSession.Tab, group: TabGroup?, index: Int, closedAt: Long? = System.currentTimeMillis()) {
+    fun record(
+        tab: BrowserSession.Tab,
+        group: TabGroup?,
+        index: Int,
+        closedAt: Long? = System.currentTimeMillis(),
+        navigationState: Bundle? = null,
+    ) {
         if (!tab.recordsBrowsingActivity || (tab.address == null && group == null && !tab.isPinned)) return
-        if (entries.size >= LIMIT) entries.removeFirst()
+        if (entries.size >= LIMIT) entries.removeFirst().navigationState = null
         entries.addLast(ClosedTab(UUID.randomUUID().toString(), tab.address, tab.title.take(250), tab.scroll.coerceAtLeast(0),
-            group.takeUnless { tab.isPinned }, index.takeIf { tab.isPinned }, closedAt))
+            group.takeUnless { tab.isPinned }, index.takeIf { tab.isPinned }, closedAt).also {
+            it.navigationState = navigationState
+        })
     }
 
     fun take(id: String? = null): ClosedTab? {
@@ -98,13 +121,23 @@ internal class ClosedTabs(raw: String?) {
         entries.removeAll { it.group == null && it.url == null && it.pinnedIndex == null }
     }
 
-    fun removeWhere(excludes: (ClosedTab) -> Boolean) = entries.removeAll(excludes)
+    fun removeWhere(excludes: (ClosedTab) -> Boolean) = entries.removeAll { entry ->
+        if (excludes(entry)) {
+            entry.navigationState = null
+            true
+        } else false
+    }
 
-    fun clear() = entries.clear()
+    fun clear() {
+        for (entry in entries) entry.navigationState = null
+        entries.clear()
+    }
 
     fun clearSince(cutoff: Long?, persist: (String?) -> Boolean): Boolean {
         val kept = if (cutoff == null) emptyList() else entries.filter { it.closedAt == null || it.closedAt < cutoff }
         if (!persist(kept.takeIf { it.isNotEmpty() }?.let(::encode))) return false
+        val keptIds = kept.mapTo(HashSet()) { it.id }
+        for (entry in entries) if (entry.id !in keptIds) entry.navigationState = null
         entries.clear()
         entries.addAll(kept)
         return true

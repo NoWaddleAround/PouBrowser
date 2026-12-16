@@ -14,13 +14,13 @@ final class BrowserProfile {
                 profile.openWindows.contains { $0.privateDownloads.items.contains(where: \.isActive) }
         }
     }
+    #endif
 
     static func flushPendingSaves() {
         for profile in [main] + Array(named.values) {
             for window in profile.openWindows { window.flushPendingSave() }
         }
     }
-    #endif
 
     static func profile(_ id: UUID?) -> BrowserProfile {
         guard let id else { return main }
@@ -49,10 +49,10 @@ final class BrowserProfile {
     var sitePermissions: SitePermissionRules {
         didSet { defaults.set(sitePermissions.stored, forKey: "sitePermissionRules") }
     }
-    #if os(macOS)
     var trackingProtection: TrackingProtection {
         didSet { defaults.set(trackingProtection.rawValue, forKey: "trackingProtection") }
     }
+    #if os(macOS)
     var showsTabPreviews: Bool {
         didSet {
             defaults.set(showsTabPreviews, forKey: "showsTabPreviews")
@@ -98,8 +98,8 @@ final class BrowserProfile {
         searchSettings = SearchSettings(data: defaults.data(forKey: "searchSettings"), legacySelection: defaults.string(forKey: "searchEngine"))
         sitePermissions = SitePermissionRules(saved: defaults.dictionary(forKey: "sitePermissionRules") as? [String: [String: String]],
                                               legacyBlocks: defaults.dictionary(forKey: "deniedSitePermissions") as? [String: [String]] ?? [:])
-        #if os(macOS)
         trackingProtection = TrackingProtection(storedValue: defaults.string(forKey: "trackingProtection"))
+        #if os(macOS)
         showsTabPreviews = defaults.object(forKey: "showsTabPreviews") as? Bool ?? true
         #endif
         library.changed = { [weak sync = self.sync] in sync?.changed(.bookmarks) }
@@ -162,21 +162,19 @@ final class BrowserProfile {
     }
 
     func focus(_ window: Session) {
+        let previous = focusedWindow
         #if os(macOS)
         guard window.nativeWindow?.isKeyWindow == true,
               focusedWindow !== window || Self.main.activeWindow !== window else { return }
-        let previous = focusedWindow
         #endif
         focusedWindow = window
         Self.main.activeWindow = window
         sync.session = window
         extensions.controller.didFocusWindow(window)
-        #if os(macOS)
         if previous !== window {
             previous?.discardSpareWebView()
             window.scheduleSpareWebView()
         }
-        #endif
     }
 
     func close(_ window: Session) {

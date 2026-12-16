@@ -4,10 +4,24 @@ import android.content.Context
 import okhttp3.HttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.text.Normalizer
+import kotlin.math.exp
+import kotlin.math.pow
 
 /** A bookmark or a history entry. For a bookmark `time` is when it was added; for history the last visit. */
 internal data class Page(val url: String, val title: String, val time: Long, val visits: Int = 0, val folder: List<String> = emptyList())
+
+internal data class SuggestionItem(val page: Page, val isOpenTab: Boolean, val isBookmarked: Boolean)
+
+internal data class QuickLink(val page: Page, val fromHistory: Boolean)
+
+internal fun Page.matchesLibrarySearch(needle: String): Boolean {
+    val query = needle.lowercase()
+    if (BrowserPolicy.webUrl(url) != null && url.lowercase().contains(query)) return true
+    return title.lowercase().contains(query) || bare(url).contains(query) ||
+        folder.any { it.lowercase().contains(query) }
+}
 
 private val folderLineBreak = Regex("[\r\n\u000B\u000C\u0085\u2028\u2029]")
 internal fun bookmarkFolder(names: List<String>) = names.take(32).mapNotNull { name ->
@@ -97,6 +111,273 @@ internal fun startPageTiles(
 ): List<Page> {
     if (!showShortcuts || isPrivate) return emptyList()
     return bookmarks.take(8).ifEmpty { byVisits(history).take(8) }
+}
+
+internal fun effectiveStartPageShortcuts(
+    quickLinks: List<QuickLink>?,
+    bookmarks: List<Page>,
+    history: List<Page>,
+): List<QuickLink> {
+    if (quickLinks != null) return quickLinks
+    if (bookmarks.isNotEmpty()) return bookmarks.take(8).map { QuickLink(it, fromHistory = false) }
+    return byVisits(history).take(8).map { QuickLink(it, fromHistory = true) }
+}
+
+internal fun normalizeQuickLinkUrl(raw: String): HttpUrl? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty() || trimmed.any(Char::isWhitespace)) return null
+    BrowserPolicy.webUrl(trimmed)?.let { return it }
+    if ("://" in trimmed) return null
+    val authority = trimmed.takeWhile { it !in "/?#" }
+    val looksLikeHost = '.' in authority || authority.startsWith('[') ||
+        authority.substringBefore(':').equals("localhost", ignoreCase = true)
+    if (!looksLikeHost) return null
+    val scheme = if (BrowserPolicy.webUrl("http://$trimmed")?.let { BrowserPolicy.isLocal(it.host) } == true) "http" else "https"
+    return BrowserPolicy.webUrl("$scheme://$trimmed")
+}
+
+private const val FRECENCY_LAMBDA = 0.023104906018664844 // ln(2) / 30 days
+private const val DAY_MS = 86_400_000L
+private val schemePrefixPattern = Regex("^[^:]+://")
+
+private fun canonicalKey(url: String) = bookmarkKey(url) ?: url
+
+private fun addressText(raw: String, matching: String): String {
+    if (matching.startsWith("http:") || matching.startsWith("https:")) return raw
+    val address = when {
+        raw.startsWith("https://") -> raw.drop(8)
+        raw.startsWith("http://") -> raw.drop(7)
+        else -> raw
+    }
+    return if (!matching.startsWith("www.") && address.startsWith("www.")) address.drop(4) else address
+}
+
+private fun isSignInPath(path: String): Boolean {
+    val lower = path.lowercase()
+    return "oauth" in lower || "callback" in lower || "login" in lower ||
+        "signin" in lower || "authorize" in lower || "sso" in lower
+}
+
+internal fun suggestEntries(
+    query: String,
+    bookmarks: List<Page>,
+    history: List<Page>,
+    openTabs: List<Page>,
+    limit: Int = 6,
+    nowMs: Long = System.currentTimeMillis(),
+    adaptiveScore: (prefix: String, url: String, today: Int) -> Double = { _, _, _ -> 0.0 },
+): List<SuggestionItem> {
+    val leading = query.trimStart()
+    if (leading.isEmpty() || limit <= 0) return emptyList()
+    val (pool, rawQuery, filtered) = when {
+        leading == "%" || leading.startsWith("% ") -> Triple(openTabs, leading.drop(1).trim(), true)
+        leading == "*" || leading.startsWith("* ") -> Triple(bookmarks, leading.drop(1).trim(), true)
+        leading == "^" || leading.startsWith("^ ") -> Triple(history, leading.drop(1).trim(), true)
+        else -> Triple(history + openTabs + bookmarks, leading.trim(), false)
+    }
+    val openTabKeys = openTabs.mapTo(HashSet()) { canonicalKey(it.url) }
+    val bookmarkKeys = bookmarks.mapTo(HashSet()) { canonicalKey(it.url) }
+    val needle = rawQuery.lowercase()
+    if (needle.isEmpty()) {
+        if (!filtered) return emptyList()
+        val seen = HashSet<String>()
+        return pool.mapNotNull { page ->
+            val key = canonicalKey(page.url)
+            if (!seen.add(key)) null
+            else SuggestionItem(page, isOpenTab = key in openTabKeys, isBookmarked = key in bookmarkKeys)
+        }.take(limit)
+    }
+
+    val today = (nowMs / DAY_MS).toInt()
+    class Ranked(val page: Page, val key: String, val relevance: Int, val adaptive: Double, val frecency: Double)
+    val matches = ArrayList<Ranked>()
+    for (page in pool) {
+        val address = addressText(page.url.lowercase(), matching = needle)
+        val title = page.title.lowercase()
+        val relevance = when {
+            address == needle || address.removeSuffix("/") == needle -> 4
+            address.startsWith(needle) -> 3
+            title.startsWith(needle) -> 2
+            needle in address || needle in title -> 1
+            else -> continue
+        }
+        val ageDays = maxOf(0.0, (nowMs - page.time).toDouble() / DAY_MS)
+        val frecency = maxOf(1, page.visits).toDouble() * exp(-FRECENCY_LAMBDA * ageDays)
+        val adaptive = adaptiveScore(needle, page.url, today)
+        matches += Ranked(page, canonicalKey(page.url), relevance, adaptive, frecency)
+    }
+    matches.sortWith(
+        compareByDescending<Ranked> { it.relevance }
+            .thenByDescending { it.adaptive }
+            .thenByDescending { it.frecency }
+            .thenByDescending { it.page.time },
+    )
+    val seen = HashSet<String>()
+    val result = ArrayList<SuggestionItem>(minOf(limit, matches.size))
+    for (item in matches) {
+        if (!seen.add(item.key)) continue
+        result += SuggestionItem(
+            page = item.page,
+            isOpenTab = item.key in openTabKeys,
+            isBookmarked = item.key in bookmarkKeys,
+        )
+        if (result.size >= limit) break
+    }
+    return result
+}
+
+internal fun addressCompletion(query: String, entries: List<Page>): Pair<String, String>? {
+    if (query.isEmpty()) return null
+    val lowerQuery = query.lowercase()
+    val hasPath = '/' in schemePrefixPattern.replaceFirst(query, "")
+    for (entry in entries) {
+        val url = BrowserPolicy.webUrl(entry.url) ?: continue
+        if (url.encodedQuery != null || url.encodedFragment != null || isSignInPath(url.encodedPath)) continue
+        val display = addressText(url.toString(), matching = lowerQuery)
+        if (display.length <= query.length) continue
+        val prefix = display.substring(0, query.length)
+        val matched = if (hasPath) prefix == query else prefix.equals(query, ignoreCase = true)
+        if (matched) return (query + display.substring(query.length)) to entry.url
+    }
+    return null
+}
+
+/** Adaptive input history: remembers which URL the user picked for a typed prefix, with 0.975/day decay. */
+internal class InputHistoryStore(private val file: File? = null) {
+    private data class InputChoice(var useCount: Double, var lastDay: Int)
+
+    private val choices = LinkedHashMap<String, LinkedHashMap<String, InputChoice>>()
+
+    init {
+        load()
+    }
+
+    fun record(prefix: String, url: String, nowMs: Long = System.currentTimeMillis()) {
+        val clean = prefix.trim().lowercase()
+        if (clean.length < 2) return
+        val parsed = BrowserPolicy.webUrl(url) ?: return
+        val key = pageKey(parsed)
+        val today = (nowMs / DAY_MS).toInt()
+        val bucket = choices.getOrPut(clean) { LinkedHashMap() }
+        val iterator = bucket.entries.iterator()
+        while (iterator.hasNext()) {
+            val (_, choice) = iterator.next()
+            val elapsed = maxOf(0, today - choice.lastDay)
+            val decayed = choice.useCount * 0.975.pow(elapsed)
+            if (decayed < 0.1) {
+                iterator.remove()
+            } else {
+                choice.useCount = decayed
+                choice.lastDay = today
+            }
+        }
+        val previous = bucket[key]?.useCount ?: 0.0
+        bucket[key] = InputChoice(minOf(10.0, previous * 0.9 + 1.0), today)
+        if (bucket.size > MAX_URLS_PER_PREFIX) {
+            val kept = bucket.entries.sortedByDescending { it.value.useCount }.take(MAX_URLS_PER_PREFIX)
+            bucket.clear()
+            for ((k, v) in kept) bucket[k] = v
+        }
+        if (choices.size > MAX_PREFIXES) {
+            val oldest = choices.entries.minByOrNull { (_, b) -> b.values.maxOfOrNull { it.lastDay } ?: 0 }?.key
+            if (oldest != null) choices.remove(oldest)
+        }
+        save()
+    }
+
+    fun score(prefix: String, url: String, today: Int): Double {
+        val clean = prefix.trim().lowercase()
+        if (clean.isEmpty()) return 0.0
+        val key = canonicalKey(url)
+        var best = 0.0
+        choices[clean]?.get(key)?.let { exact ->
+            val decayed = exact.useCount * 0.975.pow(maxOf(0, today - exact.lastDay))
+            if (decayed >= 0.1) best = maxOf(best, decayed * 2.0)
+        }
+        for ((storedPrefix, bucket) in choices) {
+            if (storedPrefix == clean || !storedPrefix.startsWith(clean)) continue
+            bucket[key]?.let { choice ->
+                val decayed = choice.useCount * 0.975.pow(maxOf(0, today - choice.lastDay))
+                if (decayed >= 0.1) best = maxOf(best, decayed)
+            }
+        }
+        return best
+    }
+
+    fun prune(matchesUrl: (String) -> Boolean) {
+        var changed = false
+        val prefixIter = choices.entries.iterator()
+        while (prefixIter.hasNext()) {
+            val (_, bucket) = prefixIter.next()
+            val urlIter = bucket.keys.iterator()
+            while (urlIter.hasNext()) {
+                if (matchesUrl(urlIter.next())) {
+                    urlIter.remove()
+                    changed = true
+                }
+            }
+            if (bucket.isEmpty()) prefixIter.remove()
+        }
+        if (changed) save()
+    }
+
+    fun clear() {
+        choices.clear()
+        runCatching { file?.delete() }
+    }
+
+    internal fun prefixCount(): Int = choices.size
+    internal fun urlCountFor(prefix: String): Int = choices[prefix.trim().lowercase()]?.size ?: 0
+
+    private fun load() {
+        val target = file ?: return
+        if (!target.isFile || target.length() > MAX_FILE_BYTES) return
+        runCatching {
+            val root = JSONObject(target.readText(Charsets.UTF_8))
+            val keys = root.keys()
+            while (keys.hasNext()) {
+                val prefix = keys.next()
+                val obj = root.optJSONObject(prefix) ?: continue
+                val bucket = LinkedHashMap<String, InputChoice>()
+                val urlKeys = obj.keys()
+                while (urlKeys.hasNext()) {
+                    val urlKey = urlKeys.next()
+                    val row = obj.optJSONObject(urlKey) ?: continue
+                    val count = row.optDouble("useCount", Double.NaN)
+                    val day = row.optInt("lastDay", 0)
+                    if (count.isFinite() && count >= 0.1) bucket[urlKey] = InputChoice(count, day)
+                }
+                if (bucket.isNotEmpty()) choices[prefix] = bucket
+            }
+        }
+    }
+
+    private fun save() {
+        val target = file ?: return
+        runCatching {
+            target.parentFile?.mkdirs()
+            val root = JSONObject()
+            for ((prefix, bucket) in choices) {
+                val obj = JSONObject()
+                for ((urlKey, choice) in bucket) {
+                    obj.put(urlKey, JSONObject().put("useCount", choice.useCount).put("lastDay", choice.lastDay))
+                }
+                root.put(prefix, obj)
+            }
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            tmp.writeText(root.toString(), Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(root.toString(), Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+
+    companion object {
+        private const val MAX_URLS_PER_PREFIX = 5
+        private const val MAX_PREFIXES = 200
+        private const val MAX_FILE_BYTES = 1_000_000L
+    }
 }
 
 /** Address suggestions: bookmarks first, then history by visits, then by the last visit. Never leaves the device. */
@@ -240,11 +521,17 @@ internal object BookmarkFile {
 /** Bookmarks and history, newest first, kept as JSON in the app's private preferences. */
 internal class Library(context: Context, profile: BrowserProfile) {
     private val store = profile.preferences(context, "library")
+    private val inputHistory = InputHistoryStore(profile.files(context, "input-history.json"))
     var bookmarkCollection = BookmarkCollection.withFolders(read("bookmarks"), readFolders())
         private set
     val bookmarks get() = bookmarkCollection.pages
     var history = read("history")
         private set
+    var quickLinks: List<QuickLink>? = readQuickLinks()
+        set(value) {
+            field = value
+            saveQuickLinks(value)
+        }
     var historyDeletionGeneration = 0L
         private set
     /** The user added or removed a bookmark (for sync). */
@@ -332,35 +619,55 @@ internal class Library(context: Context, profile: BrowserProfile) {
 
     fun visited(url: HttpUrl, title: String) {
         val address = pageKey(url)
-        val old = history.find { it.url == address }
+        val old = history.find { canonicalKey(it.url) == address }
         val visits = (old?.visits ?: 0).coerceIn(0, Int.MAX_VALUE - 1) + 1
         val entry = Page(address, title.ifBlank { old?.title.orEmpty() }, System.currentTimeMillis(), visits)
-        history = (listOf(entry) + history.filter { it.url != address }).take(HISTORY_LIMIT)
+        history = (listOf(entry) + history.filterNot { canonicalKey(it.url) == address }).take(HISTORY_LIMIT)
         saveHistory()
     }
 
     /** A title that arrives after the page finished loading. */
     fun retitle(url: HttpUrl, title: String) {
+        if (title.isBlank()) return
         val address = pageKey(url)
-        if (title.isBlank() || history.none { it.url == address && it.title != title }) return
-        history = history.map { if (it.url == address) it.copy(title = title) else it }
+        val index = history.indexOfFirst { canonicalKey(it.url) == address }
+        if (index < 0 || history[index].title == title) return
+        history = history.toMutableList().apply { set(index, this[index].copy(title = title)) }
         saveHistory()
     }
 
     fun removeVisit(url: String) {
         historyDeletionGeneration++
-        history = history.filter { it.url != url }
+        val key = canonicalKey(url)
+        history = history.filter { it.url != url && canonicalKey(it.url) != key }
         saveHistory()
+        inputHistory.prune { canonicalKey(it) == key }
+        quickLinks?.let { links ->
+            val kept = links.filterNot { it.fromHistory && canonicalKey(it.page.url) == key }
+            if (kept.size != links.size) quickLinks = kept
+        }
     }
 
     fun removeSite(site: String) {
         historyDeletionGeneration++
-        history = history.filter { page -> BrowserPolicy.webUrl(page.url)?.let(BrowserPolicy::site) != site }
+        val target = site.trim().lowercase().trimEnd('.')
+        fun matchesSite(rawUrl: String): Boolean {
+            val parsed = BrowserPolicy.webUrl(rawUrl) ?: return false
+            val host = parsed.host.lowercase().trimEnd('.')
+            return host == target || host.endsWith(".$target") || BrowserPolicy.site(parsed) == target
+        }
+        history = history.filterNot { matchesSite(it.url) }
         saveHistory()
+        inputHistory.prune(::matchesSite)
+        quickLinks?.let { links ->
+            val kept = links.filterNot { it.fromHistory && matchesSite(it.page.url) }
+            if (kept.size != links.size) quickLinks = kept
+        }
     }
 
     fun clearHistory(since: Long? = null): Boolean {
         historyDeletionGeneration++
+        val removedKeys = if (since == null) null else history.filter { it.time >= since }.mapTo(HashSet()) { canonicalKey(it.url) }
         val kept = if (since == null) emptyList() else history.filter { it.time < since }
         if (since != null && kept == history) return true
         val previous = store.getString("history", null)
@@ -370,7 +677,105 @@ internal class Library(context: Context, profile: BrowserProfile) {
             return false
         }
         history = kept
+        if (since == null) {
+            inputHistory.clear()
+            quickLinks?.let { links ->
+                val keptLinks = links.filterNot { it.fromHistory }
+                if (keptLinks.size != links.size) quickLinks = keptLinks
+            }
+        } else {
+            val removed = removedKeys.orEmpty()
+            if (removed.isNotEmpty()) inputHistory.prune { canonicalKey(it) in removed }
+            val retained = kept.mapTo(HashSet()) { canonicalKey(it.url) }
+            quickLinks?.let { links ->
+                val keptLinks = links.filterNot { link ->
+                    if (!link.fromHistory) return@filterNot false
+                    val key = canonicalKey(link.page.url)
+                    key in removed || (key !in retained && link.page.time >= since)
+                }
+                if (keptLinks.size != links.size) quickLinks = keptLinks
+            }
+        }
         return true
+    }
+
+    fun suggestEntries(
+        query: String,
+        openTabs: List<Page>,
+        limit: Int = 6,
+        nowMs: Long = System.currentTimeMillis(),
+    ): List<SuggestionItem> = suggestEntries(query, bookmarks, history, openTabs, limit, nowMs, ::adaptiveScore)
+
+    fun recordInputChoice(prefix: String, url: String, nowMs: Long = System.currentTimeMillis()) =
+        inputHistory.record(prefix, url, nowMs)
+
+    internal fun adaptiveScore(prefix: String, url: String, today: Int): Double =
+        inputHistory.score(prefix, url, today)
+
+    fun addressCompletion(query: String, entries: List<Page>): Pair<String, String>? =
+        com.nowaddlearound.poubrowser.addressCompletion(query, entries)
+
+    fun effectiveStartPageShortcuts(): List<QuickLink> =
+        effectiveStartPageShortcuts(quickLinks, bookmarks, history)
+
+    fun addQuickLink(url: String, title: String?) {
+        val parsed = normalizeQuickLinkUrl(url) ?: return
+        val key = pageKey(parsed)
+        val base = effectiveStartPageShortcuts()
+        if (base.any { canonicalKey(it.page.url) == key }) return
+        val label = title?.trim()?.takeIf { it.isNotEmpty() } ?: parsed.host.removePrefix("www.")
+        quickLinks = base + QuickLink(Page(parsed.toString(), label, System.currentTimeMillis()), fromHistory = false)
+    }
+
+    fun removeQuickLinkAt(index: Int) {
+        val base = effectiveStartPageShortcuts()
+        if (index !in base.indices) return
+        quickLinks = base.filterIndexed { i, _ -> i != index }
+    }
+
+    fun moveQuickLink(from: Int, to: Int) {
+        val base = effectiveStartPageShortcuts().toMutableList()
+        if (from !in base.indices || to !in base.indices || from == to) return
+        val item = base.removeAt(from)
+        base.add(to, item)
+        quickLinks = base
+    }
+
+    fun resetQuickLinks() {
+        quickLinks = null
+    }
+
+    private fun readQuickLinks(): List<QuickLink>? {
+        val raw = store.getString("quickLinks", null) ?: return null
+        return runCatching {
+            val rows = JSONArray(raw)
+            (0 until rows.length()).mapNotNull { index ->
+                val row = rows.optJSONObject(index) ?: return@mapNotNull null
+                val url = row.optString("url")
+                if (BrowserPolicy.webUrl(url) == null) return@mapNotNull null
+                QuickLink(
+                    page = Page(url, row.optString("title"), row.optLong("time"), row.optInt("visits")),
+                    fromHistory = row.optBoolean("fromHistory", false),
+                )
+            }
+        }.getOrNull()
+    }
+
+    private fun saveQuickLinks(links: List<QuickLink>?) {
+        if (links == null) {
+            store.edit().remove("quickLinks").apply()
+            return
+        }
+        val rows = JSONArray().apply {
+            for (link in links) put(JSONObject().apply {
+                put("url", link.page.url)
+                put("title", link.page.title.take(250))
+                put("time", link.page.time)
+                put("visits", link.page.visits)
+                put("fromHistory", link.fromHistory)
+            })
+        }
+        store.edit().putString("quickLinks", rows.toString()).apply()
     }
 
     private fun read(name: String): List<Page> = runCatching {

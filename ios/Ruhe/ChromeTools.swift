@@ -52,13 +52,11 @@ struct DownloadsView: View {
     @State private var unavailable = false
     @State private var retryUnavailable = false
     @State private var pauseUnavailable = false
-    #if os(macOS)
     @State private var historyToClear: DownloadList?
     @State private var confirmsClearingHistory = false
     @State private var folderToChange: DownloadList?
     @State private var choosesDownloadFolder = false
     @State private var folderUnavailable = false
-    #endif
     #if os(iOS)
     @State private var share: SharedFile?
     #endif
@@ -118,27 +116,17 @@ struct DownloadsView: View {
             .overlay {
                 if shown.isEmpty { ContentUnavailableView(L("Keine Downloads", "No downloads"), systemImage: "arrow.down.circle") }
             }
-            #if os(macOS)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 VStack(spacing: 0) {
                     Divider()
-                    macDownloadActions(downloads, canClearHistory: shown.contains { $0.state == .done })
+                    downloadActions(downloads, canClearHistory: shown.contains { $0.state == .done })
                 }
                 .background(.bar)
             }
-            #endif
             .navigationTitle(L("Downloads", "Downloads"))
             .inlineNavigationTitle()
             .toolbar {
                 ToolbarItem(placement: .confirmationAction) { Button(L("Fertig", "Done")) { dismiss() } }
-                #if os(iOS)
-                ToolbarItem(placement: .browserLeading) {
-                    Button(L("Ordner öffnen", "Open folder"), systemImage: "folder") {
-                        // The Files app shows the app's Downloads directory (UIFileSharingEnabled).
-                        if let url = URL(string: "shareddocuments://" + downloads.folder.path()) { UIApplication.shared.open(url) }
-                    }
-                }
-                #endif
             }
         }
         #if os(macOS)
@@ -153,7 +141,6 @@ struct DownloadsView: View {
         .alert(L("Dateiteil zum Pausieren gerade nicht verfügbar", "Partial file unavailable for pausing"), isPresented: $pauseUnavailable) {
             Button("OK", role: .cancel) {}
         }
-        #if os(macOS)
         .fileImporter(isPresented: $choosesDownloadFolder, allowedContentTypes: [.folder]) { result in
             defer { folderToChange = nil }
             guard let folderToChange, session.current?.isPrivate == false, !session.isProfileHidden,
@@ -177,18 +164,25 @@ struct DownloadsView: View {
             Text(L("Gespeicherte Dateien und laufende Downloads bleiben erhalten.",
                    "Saved files and active downloads are kept."))
         }
-        #endif
         #if os(iOS)
         .sheet(item: $share) { ShareSheet(file: $0.url).presentationDetents([.medium, .large]) }
         #endif
     }
 
-    #if os(macOS)
-    private func macDownloadActions(_ downloads: DownloadList, canClearHistory: Bool) -> some View {
+    private func downloadActions(_ downloads: DownloadList, canClearHistory: Bool) -> some View {
         HStack {
             Menu(L("Downloadordner", "Download Folder"), systemImage: "folder") {
                 Button(L("Ordner öffnen", "Open Folder")) {
+                    #if os(macOS)
                     folderUnavailable = (try? downloads.withCurrentFolder { NSWorkspace.shared.open($0) }) != true
+                    #else
+                    let opened = (try? downloads.withCurrentFolder { folder in
+                        guard let url = URL(string: "shareddocuments://" + folder.path()) else { return false }
+                        UIApplication.shared.open(url)
+                        return true
+                    }) ?? false
+                    folderUnavailable = !opened
+                    #endif
                 }
                 if session.current?.isPrivate == false, !session.isProfileHidden {
                     Button(L("Ordner auswählen …", "Choose Folder …")) {
@@ -211,7 +205,6 @@ struct DownloadsView: View {
         }
         .padding(12)
     }
-    #endif
 
     private func row(_ item: DownloadItem) -> some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -289,7 +282,6 @@ struct TabSearchView: View {
             .navigationTitle(L("Tabs suchen", "Search tabs"))
             .inlineNavigationTitle()
             .toolbar {
-                #if os(macOS)
                 let duplicates = session.duplicateTabs.count
                 if duplicates > 0 {
                     ToolbarItem(placement: .automatic) {
@@ -298,7 +290,6 @@ struct TabSearchView: View {
                         }
                     }
                 }
-                #endif
                 ToolbarItem(placement: .confirmationAction) { Button(L("Fertig", "Done")) { dismiss() } }
             }
         }

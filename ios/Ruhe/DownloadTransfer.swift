@@ -75,18 +75,14 @@ final class DownloadList {
     private let defaults: UserDefaults?
     var isPrivate: Bool { defaults == nil }
     let folder: URL
-    #if os(macOS)
     private static let folderBookmarkKey = "downloadFolderBookmark"
     private(set) var preferredFolderBookmark: Data?
-    #endif
     private(set) var items: [DownloadItem]
 
     init(folder: URL, defaults: UserDefaults? = nil) {
         self.folder = folder
         self.defaults = defaults
-        #if os(macOS)
         preferredFolderBookmark = defaults?.data(forKey: Self.folderBookmarkKey)
-        #endif
         items = DownloadReceipt.read(defaults?.data(forKey: Self.historyKey)).map { receipt in
             let item = DownloadItem(id: receipt.id, name: receipt.name, date: receipt.date)
             item.folderBookmark = receipt.folderBookmark
@@ -98,9 +94,7 @@ final class DownloadList {
     func start(_ download: WKDownload, id: UUID, audioOnly: Bool, store: WKWebsiteDataStore?, allows: @escaping (URL?) -> Bool,
                finished: @escaping (URL?, String, String) -> Void) {
         let item = DownloadItem(id: id, name: DownloadReceipt.fileName(download.originalRequest?.url?.lastPathComponent ?? ""))
-        #if os(macOS)
         item.folderBookmark = preferredFolderBookmark
-        #endif
         if !audioOnly {
             item.retryRequest = DownloadRetryRequest(download.originalRequest)
             item.retryStore = store
@@ -205,14 +199,9 @@ final class DownloadList {
     }
 
     func withCurrentFolder<T>(_ action: (URL) throws -> T) throws -> T {
-        #if os(macOS)
         try withFolder(preferredFolderBookmark, action)
-        #else
-        try action(folder)
-        #endif
     }
 
-    #if os(macOS)
     func chooseFolder(_ picked: URL) throws {
         guard let defaults, picked.isFileURL, picked.startAccessingSecurityScopedResource() else {
             throw CocoaError(.fileReadNoPermission)
@@ -221,7 +210,11 @@ final class DownloadList {
         guard try picked.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
             throw CocoaError(.fileReadUnsupportedScheme)
         }
+        #if os(macOS)
         let bookmark = try picked.bookmarkData(options: [.withSecurityScope])
+        #else
+        let bookmark = try picked.bookmarkData(options: [.minimalBookmark])
+        #endif
         defaults.set(bookmark, forKey: Self.folderBookmarkKey)
         preferredFolderBookmark = bookmark
     }
@@ -230,21 +223,22 @@ final class DownloadList {
         defaults?.removeObject(forKey: Self.folderBookmarkKey)
         preferredFolderBookmark = nil
     }
-    #endif
 
     private func withFolder<T>(_ bookmark: Data?, _ action: (URL) throws -> T) throws -> T {
-        #if os(macOS)
         if let bookmark {
             var stale = false
+            #if os(macOS)
             let picked = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI],
                                  bookmarkDataIsStale: &stale)
+            #else
+            let picked = try URL(resolvingBookmarkData: bookmark, options: [], bookmarkDataIsStale: &stale)
+            #endif
             guard picked.isFileURL, picked.startAccessingSecurityScopedResource() else {
                 throw CocoaError(.fileReadNoPermission)
             }
             defer { picked.stopAccessingSecurityScopedResource() }
             return try action(picked)
         }
-        #endif
         return try action(folder)
     }
 

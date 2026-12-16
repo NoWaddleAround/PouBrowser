@@ -30,11 +30,7 @@ final class Session: NSObject {
         if hasRegularTab != next { hasRegularTab = next }
     }
     var closedTabs: [ClosedTab] {
-        #if os(macOS)
         guard hasVisibleRegularTab else { return [] }
-        #else
-        guard current?.isPrivate == false, !isProfileHidden else { return [] }
-        #endif
         return profile.closedTabs.entries.filter(canReopen)
     }
     private(set) var isProfileHidden = false
@@ -43,23 +39,14 @@ final class Session: NSObject {
     /// Tabs in the order they were last looked at. Only the first few keep a live page: on an
     /// iPhone 13 every open page costs memory, and iOS ends pages and the app when it runs short.
     @ObservationIgnored private var recent = [Browser]()
-    #if os(macOS)
-    private static let awake = 12   // a Mac has the memory
-    var showsProfiles = false
-    @ObservationIgnored weak var nativeWindow: NSWindow?
     @ObservationIgnored var attachRegularWebView: ((WKWebView) -> Void)?
-    @ObservationIgnored var tabTiming: (tab: ObjectIdentifier, event: String, start: TimeInterval)?
-    @ObservationIgnored var suggestionTiming: TimeInterval?
-    @ObservationIgnored private var memoryPressureSource: DispatchSourceMemoryPressure?
     @ObservationIgnored private var spareWebView: (webView: WKWebView, controller: WKUserContentController, handler: WeakMessageHandler)?
     @ObservationIgnored private var spareTask: Task<Void, Never>?
     @ObservationIgnored private var pendingSave: DispatchWorkItem?
-    var windowNumber: Int?
     var readerRequests = 0
     var pinsStayOnDomain: Bool {
         didSet { defaults.set(pinsStayOnDomain, forKey: "pinsStayOnDomain") }
     }
-    var settingsPane: MacBrowserSettings.Pane = .general
     enum StartupMode: String { case previous, startPage, address }
     var startupMode: StartupMode {
         didSet { defaults.set(startupMode.rawValue, forKey: "startupMode") }
@@ -67,6 +54,16 @@ final class Session: NSObject {
     var startupAddress: String {
         didSet { defaults.set(startupAddress, forKey: "startupAddress") }
     }
+    #if os(macOS)
+    private static let awake = 12   // a Mac has the memory
+    var allowsSplitView = true
+    var showsProfiles = false
+    @ObservationIgnored weak var nativeWindow: NSWindow?
+    @ObservationIgnored var tabTiming: (tab: ObjectIdentifier, event: String, start: TimeInterval)?
+    @ObservationIgnored var suggestionTiming: TimeInterval?
+    @ObservationIgnored private var memoryPressureSource: DispatchSourceMemoryPressure?
+    var windowNumber: Int?
+    var settingsPane: MacBrowserSettings.Pane = .general
     var youtubeAutoplay: Bool {
         didSet {
             defaults.set(youtubeAutoplay, forKey: "youtubeAutoplay")
@@ -75,6 +72,7 @@ final class Session: NSObject {
     }
     #else
     private static let awake = 3
+    var allowsSplitView = false
     var safariSignIn: URL?
     private(set) var externalNavigationRevision = UUID()
     var closesInactiveTabs: Int {
@@ -98,9 +96,7 @@ final class Session: NSObject {
         didSet {
             defaults.set(darkPages, forKey: "darkPages")
             log("DUNKLE SEITEN \(darkPages ? "an" : "aus")")
-            #if os(macOS)
             discardSpareWebView()
-            #endif
             for tab in tabs where tab !== current { tab.sleep() }
             current?.reload()
         }
@@ -113,9 +109,7 @@ final class Session: NSObject {
         didSet {
             defaults.set(rejectsCookies, forKey: "rejectsCookies")
             log("COOKIE-BANNER ABLEHNEN \(rejectsCookies ? "an" : "aus")")
-            #if os(macOS)
             discardSpareWebView()
-            #endif
             current?.reload()
         }
     }
@@ -188,9 +182,7 @@ final class Session: NSObject {
     /// Where the library sheet opens: the menu's "Gesamtverlauf" (⌘Y) and "HTML-Datei …" want more than bookmarks.
     @ObservationIgnored var libraryPage = LibraryView.Page.bookmarks
     func openLibrary(_ page: LibraryView.Page) {
-        #if os(macOS)
         guard page != .history || hasVisibleRegularTab else { return }
-        #endif
         libraryPage = page
         showsLibrary = true
     }
@@ -242,12 +234,12 @@ final class Session: NSObject {
         let suffix = windowID.map { ".window." + $0.uuidString } ?? ""
         tabGroups = defaults.data(forKey: "tabGroups" + suffix)
             .flatMap { try? JSONDecoder().decode([BrowserTabGroup].self, from: $0) } ?? []
-        #if os(macOS)
         startupMode = defaults.string(forKey: "startupMode").flatMap(StartupMode.init(rawValue:))
             ?? (defaults.object(forKey: "restoresTabs") as? Bool == false ? .startPage : .previous)
         startupAddress = defaults.string(forKey: "startupAddress") ?? ""
-        youtubeAutoplay = defaults.object(forKey: "youtubeAutoplay") as? Bool ?? true
         pinsStayOnDomain = defaults.object(forKey: "pinsStayOnDomain") as? Bool ?? true
+        #if os(macOS)
+        youtubeAutoplay = defaults.object(forKey: "youtubeAutoplay") as? Bool ?? true
         #else
         closesInactiveTabs = defaults.integer(forKey: "closesInactiveTabs")
         #endif
@@ -282,11 +274,7 @@ final class Session: NSObject {
         memoryPressureSource = pressure
         #endif
 
-        #if os(macOS)
         let savedTabs = startupMode == .previous ? defaults.array(forKey: "tabs" + windowSuffix) as? [[String: Any]] : nil
-        #else
-        let savedTabs = defaults.array(forKey: "tabs" + windowSuffix) as? [[String: Any]]
-        #endif
         var saved = (savedTabs ?? []).map {
             (
                 url: ($0["url"] as? String).flatMap(URL.init),
@@ -306,11 +294,9 @@ final class Session: NSObject {
             index = saved.count - 1
             defaults.removeObject(forKey: "lastURL")
         }
-        #if os(macOS)
         if saved.isEmpty, startupMode == .address, let url = BrowserLink.address(startupAddress) {
             saved.append((url, nil, 0, false, .now, nil, true))
         }
-        #endif
         let savedGroupIDs = Set(tabGroups.map(\.id))
         tabs = saved.map {
             let tab = Browser(session: self, url: $0.url, title: $0.title, scroll: $0.scroll, cleansDeferredURL: $0.cleansAddress)
@@ -322,9 +308,7 @@ final class Session: NSObject {
         if tabs.isEmpty { tabs = [Browser(session: self)] }
         removeEmptyGroups()
         select(tabs[min(max(index, 0), tabs.count - 1)])
-        #if os(macOS)
         scheduleSpareWebView()
-        #endif
     }
 
     #if os(macOS)
@@ -485,17 +469,14 @@ final class Session: NSObject {
         controller.add(weakHandler, contentWorld: .defaultClient, name: "desktopPage")
         #endif
         profile.attach(to: controller)
-        #if os(macOS)
         if !isPrivate, !isTemporaryPopup, !Self.off("plain"), !Self.off("plainConfig"), !Self.off("noLists") {
             let rules = profile.trackingProtection.rules(isPrivate: false, isPopup: false, siteUnfiltered: false, permitsThirdPartyCookies: false)
             blocker.setThirdPartyCookieProtection(on: controller, enabled: rules.cookies)
             blocker.setThirdPartyScriptProtection(on: controller, enabled: rules.scripts)
         }
-        #endif
         return controller
     }
 
-    #if os(macOS)
     func scheduleSpareWebView(delay: Duration = .milliseconds(500)) {
         spareTask?.cancel()
         guard spareWebView == nil, !isProfileHidden, !Self.off("plain"), !Self.off("plainConfig"),
@@ -559,7 +540,6 @@ final class Session: NSObject {
         for tab in targets { close(tab) }
         return targets.count
     }
-    #endif
 
     func showSource() {
         let tab = current!
@@ -659,10 +639,8 @@ final class Session: NSObject {
         for old in recent.dropFirst(Self.awake) where !old.isPlaying && !old.keepsAwake && !split.contains(where: { $0 === old }) { old.sleep() }
         #if os(macOS)
         for old in recent.dropFirst(24) where old.hoverPreviewImage != nil { old.discardHoverPreview() }
-        scheduleSave()
-        #else
-        save()
         #endif
+        scheduleSave()
     }
 
     func selectAdjacentTab(by offset: Int) {
@@ -770,9 +748,7 @@ final class Session: NSObject {
 
     private func memoryIsLow() {
         log("SPEICHER knapp, verdeckte Tabs schlafen")
-        #if os(macOS)
         discardSpareWebView()
-        #endif
         for tab in tabs where (tab !== current || isProfileHidden) && !tab.isPlaying && !tab.keepsAwake &&
             tab.activeDownloads.isEmpty && !split.contains(where: { $0 === tab }) {
             tab.sleep()
@@ -787,9 +763,7 @@ final class Session: NSObject {
         let started = MacBrowserPerformance.isEnabled ? ProcessInfo.processInfo.systemUptime : nil
         #endif
         let tab = Browser(session: self, isPrivate: isPrivate)
-        #if os(macOS)
         tab.rememberOpener(source ?? current)
-        #endif
         if let source, let index = tabs.firstIndex(where: { $0 === source }) {
             tab.groupID = isPrivate ? nil : source.groupID
             tabs.insert(tab, at: insertionIndex(after: index, for: tab))
@@ -811,9 +785,7 @@ final class Session: NSObject {
         // A link out of a private tab stays private.
         let tab = Browser(session: self, url: destination, isPrivate: isPrivate ?? origin?.isPrivate ?? false,
                           cleansDeferredURL: cleaning)
-        #if os(macOS)
         tab.rememberOpener(origin)
-        #endif
         if !tab.isPrivate && isPrivate == nil { tab.groupID = origin?.groupID }
         if let currentIndex = tabs.firstIndex(where: { $0 === origin }) {
             tabs.insert(tab, at: insertionIndex(after: currentIndex, for: tab))
@@ -870,13 +842,9 @@ final class Session: NSObject {
             let entry = ClosedTab(url: tab.address, title: tab.title, scroll: tab.scrollY, group: group,
                                   pinnedIndex: tab.isPinned ? index : nil, windowID: windowID,
                                   cleansAddress: tab.cleansDeferredURL, closedAt: .now)
-            #if os(macOS)
             var closed = entry
             closed.navigation = tab.closedTabNavigation()
             profile.closedTabs.record(closed, isPrivate: tab.isPrivate, isPopup: tab.isTemporaryPopup)
-            #else
-            profile.closedTabs.record(entry, isPrivate: tab.isPrivate, isPopup: tab.isTemporaryPopup)
-            #endif
         }
         tabs.remove(at: index)
         removeEmptyGroups()
@@ -887,13 +855,8 @@ final class Session: NSObject {
         if !tab.isPrivate { extensions.controller.didCloseTab(tab, windowIsClosing: false) }
         if tabs.isEmpty { tabs = [Browser(session: self)] }
         if tab === current {
-            #if os(macOS)
             let returnID = tab.popupOpener?.dragID ?? tab.returnTabID
             select(tabs.first { $0.dragID == returnID } ?? tabs[min(index, tabs.count - 1)])
-            #else
-            let opener = tab.popupOpener
-            select(opener.flatMap { parent in tabs.first { $0 === parent } } ?? tabs[min(index, tabs.count - 1)])
-            #endif
         } else { save() }
         let windows = tab.isPrivate ? [self] : profile.openWindows + [self]
         if forgetAfterClosing, let site, forgetSites.contains(site),
@@ -972,16 +935,10 @@ final class Session: NSObject {
                 if Browser.site(tab.address) == site { window.remove(tab, forgetAfterClosing: false) }
             }
         }
-        #if os(macOS)
         var historyCleared = true
-        #endif
         if !privateBrowsing {
             profile.closedTabs.remove { Browser.site($0.url) == site }
-            #if os(macOS)
             historyCleared = library.forgetHistory(of: site)
-            #else
-            library.forgetHistory(of: site)
-            #endif
         }
         (privateBrowsing ? privateDownloads : profile.downloads).invalidateRetries(for: site)
         let types = WKWebsiteDataStore.allWebsiteDataTypes()
@@ -989,13 +946,11 @@ final class Session: NSObject {
             $0.displayName == site || $0.displayName.hasSuffix("." + site)
         }
         await store.removeData(ofTypes: types, for: records)
-        #if os(macOS)
         guard historyCleared else {
             current?.show(L("Der Verlauf dieser Website konnte nicht vollständig gelöscht werden.",
                             "This website's history could not be fully cleared."), symbol: "exclamationmark.triangle")
             return
         }
-        #endif
         if !privateBrowsing { log("VERGESSEN \(site): \(records.count) Datensätze") }
         current?.show(L("\(site) vergessen", "\(site) forgotten"), symbol: "checkmark.circle.fill")
     }
@@ -1124,7 +1079,6 @@ final class Session: NSObject {
         _ = openInNewTab(url, isPrivate: false)
     }
 
-    #if os(macOS)
     func openSharedTabs(_ urls: [URL]) {
         guard canShareTabs else { return }
         let opened = urls.filter(allowsRetainingAddress).map { Browser(session: self, url: $0) }
@@ -1133,7 +1087,6 @@ final class Session: NSObject {
         for tab in opened { extensions.controller.didOpenTab(tab) }
         select(first)
     }
-    #endif
 
     private func canReopen(_ entry: ClosedTab) -> Bool {
         guard let site = Browser.site(entry.url) else { return entry.url == nil }
@@ -1165,9 +1118,7 @@ final class Session: NSObject {
             last.group = local
         }
         let tab = Browser(session: self, url: last.url, title: last.title, scroll: last.scroll, cleansDeferredURL: last.cleansAddress ?? true)
-        #if os(macOS)
         tab.restoreClosedTabNavigation(last.navigation)
-        #endif
         tab.isPinned = last.pinnedIndex != nil
         if !tab.isPinned { tab.groupID = BrowserTabGroup.restore(last.group, into: &tabGroups) }
         let anchor = tab.groupID.flatMap { group in tabs.lastIndex { $0.groupID == group } }
@@ -1180,7 +1131,6 @@ final class Session: NSObject {
 
     /// Remembers the open tabs and reading positions for the next start, which may come sooner than
     /// the user thinks: iOS ends apps in the background when memory runs short.
-    #if os(macOS)
     func scheduleSave() {
         pendingSave?.cancel()
         let work = DispatchWorkItem { [weak self] in
@@ -1197,13 +1147,10 @@ final class Session: NSObject {
         guard pendingSave != nil else { return }
         save()
     }
-    #endif
 
     func save() {
-        #if os(macOS)
         pendingSave?.cancel()
         pendingSave = nil
-        #endif
         let kept = tabs.filter { !$0.isPrivate && !$0.isTemporaryPopup }
         defaults.set(kept.map {
             [
@@ -1225,6 +1172,7 @@ final class Session: NSObject {
         isProfileHidden = hidden
         if hidden {
             current?.dismissWebPrompt()
+            discardSpareWebView()
             save()
             flushLogNow()
             closeGlance()
@@ -1275,14 +1223,15 @@ final class Session: NSObject {
         for tab in tabs { tab.clearNavigationActivation() }
         glance?.clearNavigationActivation()
         log("APP wird verlassen")
-        #if os(macOS)
         flushPendingSave()
-        #endif
         current?.leaving(floating: floatsVideo)
     }
 
     func appWentToBackground() {
         log("APP im Hintergrund")
+        #if os(iOS)
+        discardSpareWebView()
+        #endif
         flushLogNow()
         save()
     }
@@ -1418,9 +1367,7 @@ final class Session: NSObject {
     }
 
     private func resetWindow() {
-        #if os(macOS)
         discardSpareWebView()
-        #endif
         logFlushTask?.cancel()
         logFlushTask = nil
         logLines = []

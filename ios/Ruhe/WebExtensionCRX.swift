@@ -1,4 +1,3 @@
-#if os(macOS)
 import CryptoKit
 import Foundation
 import Security
@@ -135,4 +134,3 @@ enum WebExtensionCRX {
         return value
     }
 }
-#endif

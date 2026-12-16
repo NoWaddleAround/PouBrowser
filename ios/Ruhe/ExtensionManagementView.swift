@@ -118,7 +118,6 @@ struct ExtensionManagementView: View {
                             ProgressView(L("Update wird geprüft …", "Checking update …"))
                         } else {
                             Menu(L("Aktualisieren …", "Update …"), systemImage: "arrow.clockwise") {
-                                #if os(macOS)
                                 if session.extensions.storeItem(for: context) != nil, session.extensions.canUseStore(in: session) {
                                     Button(L("Im Chrome Web Store nach Update suchen", "Check for Update in Chrome Web Store"),
                                            systemImage: "arrow.clockwise") {
@@ -126,18 +125,15 @@ struct ExtensionManagementView: View {
                                     }
                                     Divider()
                                 }
-                                #endif
                                 Button(L("Ordner auswählen …", "Choose Folder …"), systemImage: "folder") {
                                     choose(.folder, replacing: context)
                                 }
                                 Button(L("ZIP-Datei auswählen …", "Choose ZIP File …"), systemImage: "doc.zipper") {
                                     choose(.zip, replacing: context)
                                 }
-                                #if os(macOS)
                                 Button(L("CRX3-Datei auswählen …", "Choose CRX3 File …"), systemImage: "doc.badge.plus") {
                                     choose(UTType(filenameExtension: "crx") ?? .data, replacing: context)
                                 }
-                                #endif
                             }
                             .disabled(session.extensions.installing || session.extensions.updatingExtension != nil)
                         }
@@ -181,7 +177,6 @@ struct ExtensionManagementView: View {
                 Menu(L("Erweiterung hinzufügen …", "Add Extension …")) {
                     Button(L("Ordner auswählen …", "Choose Folder …"), systemImage: "folder") { choose(.folder) }
                     Button(L("ZIP-Datei auswählen …", "Choose ZIP File …"), systemImage: "doc.zipper") { choose(.zip) }
-                    #if os(macOS)
                     Button(L("CRX3-Datei auswählen …", "Choose CRX3 File …"), systemImage: "doc.badge.plus") {
                         choose(UTType(filenameExtension: "crx") ?? .data)
                     }
@@ -192,17 +187,11 @@ struct ExtensionManagementView: View {
                             session.openInNewTab(URL(string: "https://chromewebstore.google.com/")!, isPrivate: false)
                         }
                     }
-                    #endif
                 }
                 .disabled(session.extensions.installing || session.extensions.updatingExtension != nil)
             } footer: {
-                #if os(macOS)
                 Text(L("PouBrowser unterstützt kompatible WebExtensions aus Ordnern, ZIP- und lokal ausgewählten CRX3-Dateien.",
                        "PouBrowser supports compatible WebExtensions from folders, ZIP files and locally selected CRX3 files."))
-                #else
-                Text(L("PouBrowser unterstützt kompatible WebExtensions aus einem Ordner oder einer ZIP-Datei.",
-                       "PouBrowser supports compatible WebExtensions from a folder or ZIP file."))
-                #endif
             }
         }
         .formStyle(.grouped)

@@ -95,7 +95,6 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
         }
     }
 
-    #if os(macOS)
     func storeItem(for context: WKWebExtensionContext) -> ChromeWebStore.Item? {
         guard let package = packages[context.uniqueIdentifier] else { return nil }
         return try? WebExtensionPackage.storeItem(at: package)
@@ -125,7 +124,12 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
     }
 
     func updateFromStore(_ previous: WKWebExtensionContext, in session: Session) async {
-        guard let item = storeItem(for: previous), canUseStore(in: session), let window = NSApp.keyWindow else { return }
+        #if os(macOS)
+        let window = NSApp.keyWindow
+        #else
+        let window = session.current?.webView?.window
+        #endif
+        guard let item = storeItem(for: previous), canUseStore(in: session), let window else { return }
         await update(previous, sourceName: "Chrome Web Store", window: window, stillAllowed: {
             canUseStore(in: session) && window.isKeyWindow
         }) { stage, package in
@@ -135,7 +139,6 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
             }.value
         }
     }
-    #endif
 
     private func install(packageName: String, source: String? = nil, window: ExtensionPermissionWindow? = nil,
                          stillAllowed: () -> Bool = { true }, stage: (URL) async throws -> Void) async {
@@ -229,14 +232,12 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
             #endif
             let review = try WebExtensionUpdateReview(original: previous.webExtension, candidate: candidate,
                                                       denied: Set(denied[identifier] ?? []), identityVerified: signer != nil)
-            #if os(macOS)
             if try WebExtensionPackage.storeItem(at: package) != nil,
                !ChromeWebStore.isNewer(review.newVersion, than: review.oldVersion) {
                 settingsError = L("Der Chrome Web Store bietet keine neuere Version an.",
                                   "The Chrome Web Store offers no newer version.")
                 return
             }
-            #endif
             let name = Self.name(of: previous)
             var summary = "Version \(review.oldVersion) → \(review.newVersion)\n\(sourceName)"
             if !review.removedGrants.isEmpty {
@@ -686,12 +687,20 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
         guard updatingExtension != context.uniqueIdentifier, !grants.isEmpty, context.isLoaded,
               grants.allSatisfy({ isAllowed($0, in: context) }) else { return false }
         let name = Self.name(of: context)
-        #if os(macOS)
         let candidate = requestedTab != nil ? requestedTab as? Browser : session?.current
+        #if os(macOS)
         guard let tab = candidate, let window = tab.session.nativeWindow else { return false }
+        #else
+        guard let tab = candidate, let window = tab.webView?.window else { return false }
+        #endif
         let revision = tab.navigationRevision
         func isCurrent() -> Bool {
-            tab.session.profile === profile && tab.session.nativeWindow === window && window.isKeyWindow
+            #if os(macOS)
+            let activeWindow = tab.session.nativeWindow === window && window.isKeyWindow
+            #else
+            let activeWindow = tab.webView?.window === window && window.windowScene?.activationState == .foregroundActive
+            #endif
+            return tab.session.profile === profile && activeWindow
                 && tab.session.current === tab && !tab.isPrivate && !tab.isTemporaryPopup
                 && !tab.session.isProfileHidden && tab.navigationRevision == revision
         }
@@ -700,10 +709,6 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
                                                grants: grants, destinationProfile: profile.displayName,
                                                action: L("Erlauben", "Allow"), window: window)
         guard isCurrent() else { return false }
-        #else
-        let approved = await confirmPermission(title: L("\(name) fragt Zugriff an", "\(name) requests access"),
-                                               grants: grants, action: L("Erlauben", "Allow"))
-        #endif
         return approved && context.isLoaded && updatingExtension != context.uniqueIdentifier &&
             grants.allSatisfy { isAllowed($0, in: context) }
     }

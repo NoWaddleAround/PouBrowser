@@ -8,16 +8,19 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.Bundle
+import android.os.PersistableBundle
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
 import android.view.InputDevice
 import android.view.MotionEvent
 import android.content.ClipData
+import android.content.ClipDescription
 import android.content.ClipboardManager
 import android.net.http.SslError
 import android.webkit.ConsoleMessage
 import android.webkit.HttpAuthHandler
+import android.webkit.JavascriptInterface
 import android.webkit.SslErrorHandler
 import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
@@ -95,6 +98,10 @@ internal class BrowserSession(
         fun askUnresponsive(done: (Boolean) -> Unit) = done(false)
         /** A tab's sound started or stopped. */
         fun mediaChanged() {}
+        /** The pointer hovered or focused a link (empty string when cleared). */
+        fun hoverLinkChanged(url: String) {}
+        /** Called right before a tab's WebView is destroyed. */
+        fun tabDisposed(view: WebView) {}
     }
 
     enum class WipeResult { COMPLETE, PARTIAL, SAVE_FAILED }
@@ -106,6 +113,7 @@ internal class BrowserSession(
         /** A private tab's WebView profile, shared by all open private tabs: cleared when the last one closes. */
         val profile: String? = null,
     ) {
+        val id: String = UUID.randomUUID().toString()
         @Volatile var address = address
         var groupId: String? = null
             internal set
@@ -195,6 +203,18 @@ internal class BrowserSession(
         internal var upgradedFrom: HttpUrl? = null
         internal var askedUnresponsive = false
         internal var reloadWhenGone = false
+        internal var crashCount = 0
+        var keepsAwake: Boolean = false
+        var returnTabId: String? = null
+        var pageFailure: PageFailure? = null
+        var hoverLink: String = ""
+
+        internal fun rememberOpener(opener: Tab?) {
+            if (opener == null || opener === this) return
+            // Regular tabs never remember a private tab as their return target.
+            if (!isPrivate && opener.isPrivate) return
+            returnTabId = opener.id
+        }
     }
 
     private val mainThread = Handler(Looper.getMainLooper())
@@ -260,7 +280,26 @@ internal class BrowserSession(
     private var permissionSelection = Any()
     val library = Library(context, profile)
     private val groups = TabGroups(preferences.getString("tabGroups", null))
-    private val roster = SavedTabs.restore(preferences.getString("tabs", null), groups)
+    var startupMode: StartupMode = StartupMode.fromStored(preferences.getString("startupMode", null))
+        set(value) {
+            field = value
+            preferences.edit().putString("startupMode", value.stored).apply()
+        }
+    var startupAddress: String = preferences.getString("startupAddress", "").orEmpty()
+        set(value) {
+            field = value
+            preferences.edit().putString("startupAddress", value).apply()
+        }
+    var pinsStayOnDomain: Boolean = preferences.getBoolean("pinsStayOnDomain", true)
+        set(value) {
+            field = value
+            preferences.edit().putBoolean("pinsStayOnDomain", value).apply()
+        }
+    private val roster = when (startupMode) {
+        StartupMode.START_PAGE -> mutableListOf(Tab())
+        StartupMode.ADDRESS -> mutableListOf(Tab(address = BrowserPolicy.webUrl(startupAddress.trim())))
+        StartupMode.PREVIOUS -> SavedTabs.restore(preferences.getString("tabs", null), groups)
+    }
     private val recent = mutableListOf<Tab>()
     private val closed = ClosedTabs(preferences.getString("closedTabs", null))
     private val diagnostics = ArrayDeque<String>()
@@ -294,9 +333,33 @@ internal class BrowserSession(
     /** Sites the user blocked: nothing loads from them or their subdomains. Read from request threads. */
     private val blockedSites: MutableSet<String> =
         ConcurrentHashMap.newKeySet<String>().apply { addAll(preferences.getStringSet("blockedSites", emptySet()).orEmpty()) }
+    val thirdPartyCookieExceptions: MutableSet<String> =
+        ConcurrentHashMap.newKeySet<String>().apply { addAll(preferences.getStringSet("thirdPartyCookieExceptions", emptySet()).orEmpty()) }
+    var trackingProtection: TrackingProtection = TrackingProtection.fromStored(preferences.getString("trackingProtection", null))
+        set(value) {
+            if (field == value) return
+            field = value
+            preferences.edit().putString("trackingProtection", value.stored).apply()
+            for (tab in roster) {
+                val view = tab.webView ?: continue
+                val rules = protectionRules(tab, tab.address)
+                cookiesOf(tab)?.setAcceptThirdPartyCookies(view, !rules.cookies)
+            }
+            reload()
+        }
 
     val tabs: List<Tab> get() = roster
     val tabGroups: List<TabGroup> get() = groups.all
+    var splitTab: Tab? = null
+        private set
+    val canViewHistory: Boolean get() = !current.isPrivate && current.opener == null
+    private var spareWebView: WebView? = null
+    private val spareRunnable = Runnable { prewarmSpareWebView() }
+    private var savePending = false
+    private val saveRunnable = Runnable {
+        savePending = false
+        save()
+    }
     /** A site list changed here, by its part name in the sync file. */
     var syncChanged: (String) -> Unit = {}
     val scriptlessList get() = scriptlessSites.sorted()
@@ -323,6 +386,7 @@ internal class BrowserSession(
         set(value) {
             field = value
             preferences.edit().putBoolean("dark", value).apply()
+            discardSpareWebView()
             reload()
         }
     /** Answers cookie banners with "reject" (DuckDuckGo's autoconsent). */
@@ -330,6 +394,7 @@ internal class BrowserSession(
         set(value) {
             field = value
             preferences.edit().putBoolean("rejectCookies", value).apply()
+            discardSpareWebView()
             reload()
         }
     /** Tries https before http, as Chrome's "Always use secure connections". */
@@ -356,8 +421,69 @@ internal class BrowserSession(
         recent.add(current)
     }
 
+    fun scheduleSpareWebView(delayMs: Long = 500L) {
+        mainThread.removeCallbacks(spareRunnable)
+        if (spareWebView != null) return
+        mainThread.postDelayed(spareRunnable, delayMs)
+    }
+
+    private fun prewarmSpareWebView() {
+        if (spareWebView != null) return
+        spareWebView = WebView(context).apply {
+            setBackgroundColor(context.getColor(R.color.surface))
+        }
+    }
+
+    fun takeSpareWebView(tab: Tab): WebView? {
+        val view = spareWebView ?: return null
+        spareWebView = null
+        return view
+    }
+
+    fun discardSpareWebView() {
+        mainThread.removeCallbacks(spareRunnable)
+        spareWebView?.destroy()
+        spareWebView = null
+    }
+
+    fun scheduleSave() {
+        if (savePending) return
+        savePending = true
+        mainThread.postDelayed(saveRunnable, 250L)
+    }
+
+    fun flushPendingSave() {
+        if (!savePending) return
+        savePending = false
+        mainThread.removeCallbacks(saveRunnable)
+        save()
+    }
+
+    fun showSplit(with: Tab?) {
+        if (with == null || with !in roster || with === current || with.isPrivate || with.opener != null ||
+            current.isPrivate || current.opener != null
+        ) {
+            closeSplit()
+            return
+        }
+        splitTab = with
+        (with.webView ?: makeWebView(with)).onResume()
+        events.pageChanged()
+    }
+
+    fun closeSplit() {
+        val split = splitTab ?: return
+        split.webView?.onPause()
+        splitTab = null
+        events.pageChanged()
+    }
+
     fun select(tab: Tab) {
         if (tab !in roster) return
+        if (splitTab === tab || tab.isPrivate || tab.opener != null) {
+            splitTab?.takeIf { it !== tab }?.webView?.onPause()
+            splitTab = null
+        }
         if (current !== tab) {
             permissionSelection = Any()
             remember(current)
@@ -367,12 +493,13 @@ internal class BrowserSession(
             current.webView?.onPause()
             current = tab
             events.clearNotice()   // a lasting notice ("Load anyway") belongs to the tab it came from
+            events.hoverLinkChanged(tab.hoverLink)
         }
         recent.remove(tab)
         recent.add(0, tab)
         activeView.onResume()
         recent.drop(3).forEach(::park)
-        save()
+        scheduleSave()
         events.pageChanged()
     }
 
@@ -447,6 +574,7 @@ internal class BrowserSession(
         // A link out of a private tab stays private.
         val tab = Tab(address = cleaned, profile = current.profile?.let { privateProfile() }).apply {
             groupId = current.groupId
+            rememberOpener(current)
         }
         val insertAt = TabOrder.insertionAfter(roster, current)
         roster.add(insertAt, tab)
@@ -482,6 +610,46 @@ internal class BrowserSession(
         if (canShareTabs && allowsRetainingAddress(url)) openInNewTab(url)
     }
 
+    fun openSharedTabs(urls: List<String>) {
+        if (!canShareTabs) return
+        val valid = urls.mapNotNull { BrowserPolicy.webUrl(it)?.let(BrowserPolicy::cleanUrl) }
+            .filter(::allowsRetainingAddress)
+        if (valid.isEmpty()) return
+        var first: Tab? = null
+        var insertAt = TabOrder.insertionAfter(roster, current)
+        for (url in valid) {
+            val tab = Tab(address = url).apply {
+                groupId = current.groupId
+                rememberOpener(current)
+            }
+            roster.add(insertAt++, tab)
+            if (first == null) first = tab
+        }
+        first?.let(::select)
+    }
+
+    fun duplicateTabs(): List<Tab> = TabOrder.duplicateTabs(
+        tabs = roster,
+        current = current,
+        isPrivate = { it.isPrivate },
+        isTemporaryPopup = { it.opener != null },
+        isPinned = { it.isPinned },
+        urlOf = { it.address?.toString() },
+    )
+
+    fun closeDuplicateTabs(): Int {
+        val targets = duplicateTabs()
+        if (targets.isEmpty()) return 0
+        val sites = linkedSetOf<String>()
+        for (tab in targets.asReversed()) {
+            removeClosedTab(tab, roster.indexOf(tab))?.let(sites::add)
+        }
+        save()
+        events.pageChanged()
+        for (site in sites) forgetAfterLastTab(site, current.profile)
+        return targets.size
+    }
+
     fun openExternal(raw: String?) {
         val url = raw?.let(BrowserPolicy::webUrl)?.let(BrowserPolicy::cleanUrl) ?: return
         if (current.address == null) open(url)
@@ -493,8 +661,12 @@ internal class BrowserSession(
         if (index < 0) return
         val site = removeClosedTab(tab, index)
         if (roster.isEmpty()) roster.add(Tab())
-        if (current === tab) select(tab.opener?.takeIf { it in roster } ?: roster[index.coerceAtMost(roster.lastIndex)])
-        else {
+        if (current === tab) {
+            val target = tab.opener?.takeIf { it in roster }
+                ?: tab.returnTabId?.let { id -> roster.firstOrNull { it.id == id } }
+                ?: roster[index.coerceAtMost(roster.lastIndex)]
+            select(target)
+        } else {
             save()
             events.pageChanged()
         }
@@ -516,7 +688,12 @@ internal class BrowserSession(
     private fun removeClosedTab(tab: Tab, index: Int): String? {
         remember(tab)
         val site = tab.address?.let(BrowserPolicy::site)
-        if (site !in forgetSites && blockedSite(tab.address?.host) == null) closed.record(tab, groups[tab.groupId], index)
+        if (site !in forgetSites && blockedSite(tab.address?.host) == null) {
+            val state = if (tab.recordsBrowsingActivity) {
+                tab.webView?.let { view -> Bundle().takeIf { view.saveState(it) != null } } ?: tab.history
+            } else null
+            closed.record(tab, groups[tab.groupId], index, navigationState = state)
+        }
         discard(tab)
         return site
     }
@@ -528,6 +705,7 @@ internal class BrowserSession(
 
     /** Takes a tab out for good; the last private tab takes the private cookies and storage with it. */
     private fun discard(tab: Tab) {
+        if (splitTab === tab) splitTab = null
         roster.remove(tab)
         recent.remove(tab)
         dispose(tab)
@@ -602,7 +780,9 @@ internal class BrowserSession(
         val tab = Tab(item.url, item.title, item.scroll).apply {
             isPinned = item.pinnedIndex != null
             if (!isPinned) groupId = item.group?.let(groups::restore)
+            history = item.navigationState
         }
+        item.navigationState = null
         roster.add(TabOrder.insertionFor(roster, tab, item.pinnedIndex), tab)
         select(tab)
         return true
@@ -649,6 +829,7 @@ internal class BrowserSession(
 
     fun reload() {
         val url = current.address ?: return
+        current.pageFailure = null
         if (current.crashed || activeView.url == null) {
             current.crashed = false
             load(current, activeView, url)
@@ -661,7 +842,20 @@ internal class BrowserSession(
         }
     }
 
+    fun canDismissPageFailure(tab: Tab): Boolean =
+        tab.pageFailure?.let { !it.replacesCommittedPage } == true && tab.committed != null
+
+    fun clearPageFailure(tab: Tab) {
+        if (tab.pageFailure == null) return
+        tab.pageFailure = null
+        changed(tab)
+    }
+
     fun goBack(): Boolean {
+        if (canDismissPageFailure(current)) {
+            clearPageFailure(current)
+            return true
+        }
         if (!activeView.canGoBack()) return false
         goHistory(-1)
         return true
@@ -681,6 +875,30 @@ internal class BrowserSession(
     fun scriptsAllowed(url: HttpUrl?): Boolean = url == null || BrowserPolicy.site(url) !in scriptlessSites
 
     fun filteringAllowed(url: HttpUrl?): Boolean = url == null || BrowserPolicy.site(url) !in unfilteredSites
+
+    fun canChangeSiteFiltering(tab: Tab): Boolean =
+        tab.address != null && (tab.isPrivate || trackingProtection != TrackingProtection.SYSTEM)
+
+    fun permitsThirdPartyCookies(site: String): Boolean = site in thirdPartyCookieExceptions
+
+    fun setThirdPartyCookiesAllowed(allowed: Boolean, site: String) {
+        val changed = if (allowed) thirdPartyCookieExceptions.add(site) else thirdPartyCookieExceptions.remove(site)
+        if (!changed) return
+        preferences.edit().putStringSet("thirdPartyCookieExceptions", thirdPartyCookieExceptions.toSet()).apply()
+        if (current.address?.let(BrowserPolicy::site) == site) reload()
+    }
+
+    private fun protectionRules(tab: Tab, url: HttpUrl?): TrackingProtection.Rules {
+        val site = url?.let(BrowserPolicy::site)
+        val siteUnfiltered = site != null && site in unfilteredSites
+        val permitsCookies = site != null && permitsThirdPartyCookies(site)
+        return trackingProtection.rules(
+            isPrivate = tab.isPrivate,
+            isPopup = tab.opener != null,
+            siteUnfiltered = siteUnfiltered,
+            permitsThirdPartyCookies = permitsCookies,
+        )
+    }
 
     fun desktopAllowed(url: HttpUrl?): Boolean = url != null && BrowserPolicy.site(url) in desktopSites
 
@@ -922,6 +1140,8 @@ internal class BrowserSession(
     }
 
     fun save() {
+        savePending = false
+        mainThread.removeCallbacks(saveRunnable)
         remember(current)
         val saved = SavedTabs.capture(roster, current, groups)
         preferences.edit().putString("tabs", saved.tabs).putString("tabGroups", saved.groups)
@@ -931,13 +1151,33 @@ internal class BrowserSession(
     }
 
     fun trim() {
+        discardSpareWebView()
         for (tab in roster) {
             tab.preview = null
-            if (tab !== current) park(tab)
+            if (tab !== current && tab !== splitTab && !tab.playing && !tab.keepsAwake) park(tab)
+        }
+    }
+
+    /** Clears cookies, web storage, cache and geolocation permissions for this profile without wiping tabs, bookmarks or history. */
+    fun clearWebsiteData(onDone: () -> Unit) {
+        if (!app.profiles.hasNamedProfiles) current.webView?.clearCache(true)
+        (regularWebProfile?.geolocationPermissions ?: GeolocationPermissions.getInstance()).clearAll()
+        val storage = regularStorage()
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DELETE_BROWSING_DATA)) {
+            WebStorageCompat.deleteBrowsingData(storage) { onDone() }
+        } else {
+            storage.deleteAllData()
+            val cookies = regularCookies()
+            cookies.removeAllCookies {
+                cookies.flush()
+                onDone()
+            }
         }
     }
 
     fun wipe(onComplete: (WipeResult) -> Unit) {
+        discardSpareWebView()
+        splitTab = null
         if (!supportsFullWipe && !app.profiles.hasNamedProfiles) activeView.clearCache(true)
         roster.toList().forEach(::discard)
         diagnostics.clear()
@@ -969,6 +1209,9 @@ internal class BrowserSession(
     }
 
     fun destroy() {
+        flushPendingSave()
+        discardSpareWebView()
+        splitTab = null
         roster.forEach(::dispose)
         downloads.forgetPrivate()
         privateSession?.let(::clearProfile)
@@ -977,16 +1220,31 @@ internal class BrowserSession(
 
     private fun readAsset(name: String) = context.assets.open(name).bufferedReader().use { it.readText() }
 
+    private inner class PageBridge(private val tab: Tab) {
+        @JavascriptInterface
+        fun hover(href: String) {
+            val clean = href.take(2048)
+            mainThread.post {
+                if (tab.hoverLink == clean) return@post
+                tab.hoverLink = clean
+                if (tab === current) events.hoverLinkChanged(clean)
+            }
+        }
+    }
+
     fun bindWebProfile(view: WebView, tab: Tab) {
         // WebView must be bound before it is configured or loads a page.
         val webProfile = tab.profile?.let(app::webProfile) ?: regularWebProfile
         if (webProfile != null) WebViewCompat.setProfile(view, webProfile.name)
-        (webProfile?.cookieManager ?: CookieManager.getInstance()).setAcceptThirdPartyCookies(view, false)
+        val rules = protectionRules(tab, tab.address)
+        (webProfile?.cookieManager ?: CookieManager.getInstance()).setAcceptThirdPartyCookies(view, !rules.cookies)
     }
 
     private fun makeWebView(tab: Tab): WebView {
-        val view = WebView(context)
+        val view = takeSpareWebView(tab) ?: WebView(context)
+        view.setBackgroundColor(context.getColor(R.color.surface))
         bindWebProfile(view, tab)
+        view.addJavascriptInterface(PageBridge(tab), "PouBrowser")
         if (tab.muted && WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
             WebViewCompat.setAudioMuted(view, true)
         }
@@ -1270,12 +1528,13 @@ internal class BrowserSession(
     private fun load(tab: Tab, view: WebView, requested: HttpUrl) {
         val url = httpsFirst(tab, requested)
         if (refused(tab, url, view, method = "GET")) return
+        tab.pageFailure = null
         rememberAddress(tab, url)
         tab.trustedChain = true
         tab.started = true
         tab.connectionCommitted = false
         prepare(tab, view, url)
-        view.loadUrl(url.toString())
+        view.loadUrl(url.toString(), mapOf("Sec-GPC" to "1"))
         changed(tab)
         save()
     }
@@ -1308,8 +1567,10 @@ internal class BrowserSession(
         configureDesktop(tab, view, url)
         view.settings.textZoom = zoom(url)
         tab.requested = url
+        val rules = protectionRules(tab, url)
+        cookiesOf(tab)?.setAcceptThirdPartyCookies(view, !rules.cookies)
         if (!documentStart) return
-        val filtered = filteringAllowed(url)
+        val filtered = rules.lists
         val plan = if (filtered) blocker.planScripts(url) else null
         val useWildcard = plan?.useWildcardGeneric == true
 
@@ -1387,8 +1648,8 @@ internal class BrowserSession(
 
     private fun park(tab: Tab) {
         val view = tab.webView ?: return
-        // Parking either side destroys the live window.opener connection.
-        if (tab.opener != null || roster.any { it.opener === tab }) return
+        // Parking either side destroys the live window.opener connection; keep active media, awake and split tabs alive.
+        if (tab.opener != null || roster.any { it.opener === tab } || tab.playing || tab.keepsAwake || tab === splitTab) return
         remember(tab)
         val state = Bundle()
         if (view.saveState(state) != null) tab.history = state
@@ -1400,6 +1661,7 @@ internal class BrowserSession(
         tab.permissionDocument = null
         tab.connectionCommitted = false
         tab.certificateErrorOrigin = null
+        tab.hoverLink = ""
         tab.webView = null
         tab.network.detach(view)
         scheduleDevUpdate(tab)
@@ -1417,6 +1679,7 @@ internal class BrowserSession(
         tab.globalScriptsFor = null
         tab.originScripts.clear()
         tab.originScriptsFor = null
+        events.tabDisposed(view)
         (view.parent as? ViewGroup)?.removeView(view)
         view.destroy()
     }
@@ -1660,12 +1923,18 @@ internal class BrowserSession(
                 return true
             }
             // A popup's first page counts as opened from its opener, for the filter lists' `$popup` rules.
-            if (filteringAllowed(from) && blocker.blocksPage(url, from ?: tab.opener?.let { it.committed ?: it.address })) {
+            if (protectionRules(tab, from).lists && blocker.blocksPage(url, from ?: tab.opener?.let { it.committed ?: it.address })) {
                 addRequestEvent(tab, view, request, DevNetworkLog.Kind.BLOCKED_FILTER)
                 if (tab === current) {
                     record("Von Filterliste blockiert · " + url.host)
                     events.notice(L("Von Filterliste blockiert · ", "Blocked by a filter list · ") + url.host, url)
                 }
+                return true
+            }
+            if (tab.isPinned && pinsStayOnDomain && hasGesture && !request.isRedirect &&
+                from != null && BrowserPolicy.site(from) != BrowserPolicy.site(url)
+            ) {
+                openInNewTab(url, inBackground = false)
                 return true
             }
             // An https page that sends back to http of the same host has no secure version.
@@ -1726,8 +1995,22 @@ internal class BrowserSession(
             }
             val page = if (request.isForMainFrame) BrowserPolicy.webUrl(request.url.toString())?.also { tab.requested = it }
                 else tab.requested ?: tab.committed ?: tab.address
-            val filtered = filteringAllowed(page) && !request.isForMainFrame
+            val rules = protectionRules(tab, page)
+            val filtered = rules.lists && !request.isForMainFrame
             val type = if (request.isForMainFrame) FilterEngine.DOCUMENT else TrackerBlocker.typeOf(request)
+            if (rules.scripts && !request.isForMainFrame && (type and FilterEngine.SCRIPT) != 0 && page != null) {
+                val requestUrl = BrowserPolicy.webUrl(request.url.toString())
+                if (requestUrl != null && BrowserPolicy.site(requestUrl) != BrowserPolicy.site(page)) {
+                    addRequestEvent(tab, view, request, DevNetworkLog.Kind.BLOCKED_FILTER, type = type)
+                    tab.blocked.incrementAndGet()
+                    totalBlocked.incrementAndGet()
+                    scheduleBlockedBadge()
+                    return WebResourceResponse(
+                        "application/javascript", "UTF-8", 204, "No Content",
+                        mapOf("Cache-Control" to "no-store"), ByteArrayInputStream(byteArrayOf()),
+                    )
+                }
+            }
             // An embedded frame (a video player, an ad) gets the rules for its own host before it loads.
             if (documentStart && filtered && type == FilterEngine.FRAME) {
                 val frame = BrowserPolicy.webUrl(request.url.toString())
@@ -1779,6 +2062,11 @@ internal class BrowserSession(
                 if (tab === current) events.clearNotice()
             }
             tab.failed = false
+            tab.pageFailure = null
+            if (tab.hoverLink.isNotEmpty()) {
+                tab.hoverLink = ""
+                if (tab === current) events.hoverLinkChanged("")
+            }
             tab.progress = 0
             changed(tab)
         }
@@ -1815,7 +2103,10 @@ internal class BrowserSession(
             tab.trustedChain = false
             tab.title = view.title.orEmpty().take(250)
             tab.progress = 100
-            if (!tab.failed) tab.upgradedFrom = null
+            if (!tab.failed) {
+                tab.upgradedFrom = null
+                tab.crashCount = 0
+            }
             if (!tab.failed && tab.recordsBrowsingActivity) library.visited(target, tab.title)
             tab.elementInspector?.refreshPerformance()
             if (!documentStart && scriptsAllowed(target)) {
@@ -1841,11 +2132,25 @@ internal class BrowserSession(
             if (error.errorCode == ERROR_FAILED_SSL_HANDSHAKE) {
                 tab.certificateErrorOrigin = WebsiteOrigin.from(BrowserPolicy.webUrl(request.url.toString()))
                 tab.upgradedFrom = null
+                tab.pageFailure = PageFailure(
+                    reason = PageFailure.reasonForSsl(),
+                    url = request.url.toString(),
+                    userMethod = request.method,
+                    replacesCommittedPage = tab.committed == null,
+                )
                 showCertificateFailure(tab, L("Sichere Verbindung fehlgeschlagen", "Secure connection failed"))
                 changed(tab)
                 return
             }
             if (tab.upgradedFrom?.host == request.url.host && request.url.scheme == "https") return httpsFailed(tab, view)
+            PageFailure.reasonForWebViewError(error.errorCode)?.let { reason ->
+                tab.pageFailure = PageFailure(
+                    reason = reason,
+                    url = request.url.toString(),
+                    userMethod = request.method,
+                    replacesCommittedPage = tab.committed == null,
+                )
+            }
             if (tab !== current) return
             tab.trustedChain = false
             record("Ladefehler " + error.errorCode + " · " + request.url.host.orEmpty())
@@ -1880,6 +2185,11 @@ internal class BrowserSession(
             val failure = WebsiteOrigin.forPendingCertificateError(url, requested, tab.connectionCommitted)
             if (failure != null) {
                 tab.certificateErrorOrigin = failure
+                tab.pageFailure = PageFailure(
+                    reason = PageFailure.reasonForSsl(),
+                    url = error.url.orEmpty(),
+                    replacesCommittedPage = tab.committed == null,
+                )
                 changed(tab)
             }
             val upgraded = tab.upgradedFrom
@@ -1913,12 +2223,18 @@ internal class BrowserSession(
             tab.reloadWhenGone = false
             tab.askedUnresponsive = false
             tab.crashed = true
+            tab.crashCount += 1
             tab.trustedChain = false
             dispose(tab)
-            if (reload && tab === current) {
+            if (reload && tab.crashCount <= 1 && tab === current) {
                 mainThread.post { if (tab === current) reload() }
                 return true
             }
+            tab.pageFailure = PageFailure(
+                reason = PageFailure.reasonForCrash(),
+                url = tab.address?.toString().orEmpty(),
+                replacesCommittedPage = true,
+            )
             if (tab === current) {
                 events.hideFullscreen()
                 events.notice(L("Seitenprozess beendet. Tippe auf Neu laden.", "The page's process ended. Tap Reload."))
@@ -2082,6 +2398,17 @@ internal class BrowserSession(
         "const pouTell = (kind, text) => { try { pouPrivacy.postMessage(kind + \"\\n\" + text); } catch (e) {} };\n$file\n})();"
 
     companion object {
+        fun copyLocalLink(context: Context, text: String): Boolean {
+            val manager = context.getSystemService(ClipboardManager::class.java) ?: return false
+            val clip = ClipData.newPlainText("Link", text).apply {
+                description.extras = PersistableBundle().apply {
+                    putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                }
+            }
+            manager.setPrimaryClip(clip)
+            return true
+        }
+
         /** Seeds the fingerprint noise: new at every app start, so sites cannot link visits across runs either. */
         private val SESSION_KEY = UUID.randomUUID().toString().replace("-", "")
         /**

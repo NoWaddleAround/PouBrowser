@@ -4,6 +4,8 @@ import android.app.AlertDialog
 import android.content.ClipData
 import android.content.Context
 import android.content.res.ColorStateList
+import android.content.res.Configuration
+import android.graphics.Color
 import android.graphics.drawable.InsetDrawable
 import android.text.Editable
 import android.text.InputFilter
@@ -24,6 +26,9 @@ import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
+import android.widget.Toast
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 
 internal class TabOverview(
     context: Context,
@@ -33,12 +38,50 @@ internal class TabOverview(
     onNew: (String?) -> Unit,
     onReopen: () -> Unit,
     onDone: () -> Unit,
+    private val iconCache: SiteIconCache? = null,
+    private val onOpenTabShares: (() -> Unit)? = null,
+    private val onOpenSplit: ((BrowserSession.Tab) -> Unit)? = null,
 ) : LinearLayout(context) {
     private val items = Cards()
     private class TabDrag(val tab: BrowserSession.Tab)
     private val header = context.label("Tabs", 32f, bold = true)
     private val reopenButton = context.actionLabel(L("Geschlossen", "Closed"), action = onReopen)
         .leadingIcon(R.drawable.ic_reopen).apply { contentDescription = L("Kürzlich geschlossene Tabs", "Recently Closed Tabs") }
+    private val duplicatesButton = context.actionLabel(L("Duplikate schließen", "Close duplicates")) {
+        val closedCount = session.closeDuplicateTabs()
+        refresh()
+        if (closedCount > 0) {
+            Toast.makeText(
+                context,
+                L("$closedCount Duplikate geschlossen", "$closedCount duplicates closed"),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+    }.apply {
+        fontFeatureSettings = "tnum"
+        visibility = GONE
+    }
+    private val tabSharesButton = context.actionLabel(L("Tab-Freigaben", "Tab shares")) {
+        onOpenTabShares?.invoke()
+    }.leadingIcon(R.drawable.ic_share).apply {
+        visibility = if (onOpenTabShares != null) VISIBLE else GONE
+    }
+    private val utilityRow = HorizontalScrollView(context).apply {
+        isHorizontalScrollBarEnabled = false
+        val strip = LinearLayout(context).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(context.dp(16), 0, context.dp(16), context.dp(8))
+            addView(duplicatesButton, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = context.dp(8)
+            })
+            addView(tabSharesButton, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
+                marginEnd = context.dp(8)
+            })
+            addView(reopenButton, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        }
+        addView(strip)
+        visibility = GONE
+    }
     private val grid = GridView(context)
     private val groupChips = LinearLayout(context)
     private val groupStrip = HorizontalScrollView(context).apply {
@@ -68,7 +111,9 @@ internal class TabOverview(
         inputType = InputType.TYPE_CLASS_TEXT
         imeOptions = EditorInfo.IME_ACTION_DONE or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
         setSingleLine(true)
-        setPadding(context.dp(12), 0, context.dp(12), 0)
+        minHeight = context.dp(48)
+        minimumHeight = context.dp(48)
+        setPadding(context.dp(14), 0, context.dp(14), 0)
         setOnEditorActionListener { _, action, event ->
             val enter = event?.keyCode == android.view.KeyEvent.KEYCODE_ENTER &&
                 event.action == android.view.KeyEvent.ACTION_DOWN && event.hasNoModifiers()
@@ -90,15 +135,13 @@ internal class TabOverview(
         setBackgroundColor(context.getColor(R.color.surface))
         val top = LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(context.dp(20), context.dp(8), context.dp(16), context.dp(12))
+            setPadding(context.dp(20), context.dp(8), context.dp(16), context.dp(10))
             addView(header, LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f))
-            addView(reopenButton, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT).apply {
-                marginEnd = context.dp(8)
-            })
             addView(context.actionLabel(L("Fertig", "Done"), action = onDone))
         }
         addView(top, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
-        addView(search, LayoutParams(LayoutParams.MATCH_PARENT, context.dp(42)).apply {
+        addView(utilityRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
+        addView(search, LayoutParams(LayoutParams.MATCH_PARENT, context.dp(48)).apply {
             setMargins(context.dp(16), 0, context.dp(16), context.dp(10))
         })
         addView(groupRow, LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT))
@@ -134,7 +177,15 @@ internal class TabOverview(
     }
 
     fun refresh(showCurrent: Boolean = false) {
+        val dupCount = session.duplicateTabs().size
+        duplicatesButton.visibility = if (dupCount > 0) VISIBLE else GONE
+        if (dupCount > 0) {
+            duplicatesButton.text = L("Duplikate schließen ($dupCount)", "Close duplicates ($dupCount)")
+        }
+        tabSharesButton.visibility = if (onOpenTabShares != null) VISIBLE else GONE
         reopenButton.visibility = if (session.hasClosedTabs) VISIBLE else GONE
+        utilityRow.visibility =
+            if (dupCount > 0 || onOpenTabShares != null || session.hasClosedTabs) VISIBLE else GONE
         if (showCurrent) selectedGroup = session.current.groupId
         if (selectedGroup != null && session.tabGroups.none { it.id == selectedGroup }) selectedGroup = null
         renderGroups()
@@ -198,9 +249,75 @@ internal class TabOverview(
         }
     }
 
+    private fun canMuteTab(tab: BrowserSession.Tab): Boolean =
+        (tab === session.current && session.canToggleTabMute) ||
+            (tab.webView != null && session.supportsNativeTabMute)
+
+    private fun toggleMuteTab(tab: BrowserSession.Tab) {
+        if (tab === session.current) {
+            session.toggleMute()
+        } else if (tab.webView != null && WebViewFeature.isFeatureSupported(WebViewFeature.MUTE_AUDIO)) {
+            val next = !tab.muted
+            tab.webView?.let { WebViewCompat.setAudioMuted(it, next) }
+            tab.muted = next
+        }
+        refresh()
+    }
+
+    private fun canSplitTab(tab: BrowserSession.Tab): Boolean =
+        onOpenSplit != null &&
+            resources.configuration.screenWidthDp >= 600 &&
+            tab !== session.current &&
+            !tab.isPrivate &&
+            tab.opener == null &&
+            !session.current.isPrivate &&
+            session.current.opener == null
+
     private fun showTabActions(anchor: View, tab: BrowserSession.Tab) {
         if (tab !in session.tabs || tab.opener != null) return
         PopupMenu(context, anchor).apply {
+            val address = tab.address
+            if (address != null) {
+                menu.add(L("Neu laden", "Reload")).setOnMenuItemClickListener {
+                    if (tab === session.current) {
+                        session.reload()
+                    } else if (tab.webView != null) {
+                        tab.webView?.reload()
+                    } else {
+                        onSelect(tab)
+                        session.reload()
+                    }
+                    true
+                }
+                menu.add(L("Bereinigten Link kopieren", "Copy clean link")).setOnMenuItemClickListener {
+                    val clean = BrowserPolicy.cleanUrl(address).toString()
+                    if (BrowserSession.copyLocalLink(context, clean)) {
+                        Toast.makeText(context, L("Bereinigter Link kopiert", "Clean link copied"), Toast.LENGTH_SHORT).show()
+                    }
+                    true
+                }
+            }
+            val awakeTitle = if (tab.keepsAwake) L("Wachhalten beenden", "Stop keeping awake")
+            else L("Tab wach halten", "Keep tab awake")
+            menu.add(awakeTitle).setOnMenuItemClickListener {
+                tab.keepsAwake = !tab.keepsAwake
+                refresh()
+                true
+            }
+            if (canMuteTab(tab)) {
+                val muteTitle = if (tab.muted) L("Ton einschalten", "Unmute tab")
+                else L("Stummschalten", "Mute tab")
+                menu.add(muteTitle).setOnMenuItemClickListener {
+                    toggleMuteTab(tab)
+                    true
+                }
+            }
+            if (canSplitTab(tab)) {
+                menu.add(L("In geteilter Ansicht öffnen", "Open in split view")).setOnMenuItemClickListener {
+                    onOpenSplit?.invoke(tab)
+                    true
+                }
+            }
             if (TabOrder.canDuplicate(tab)) {
                 menu.add(L("Tab duplizieren", "Duplicate tab")).setOnMenuItemClickListener {
                     session.duplicateTab(tab)?.let(onSelect)
@@ -339,6 +456,14 @@ internal class TabOverview(
             background = InsetDrawable(context.pressable(context.getColor(R.color.panel), 14), context.dp(10))
             imageTintList = ColorStateList.valueOf(context.getColor(R.color.ink))
         }
+        private val favicon = ImageView(context).apply {
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
+        }
+        private val faviconPlate = FrameLayout(context).apply {
+            addView(favicon, FrameLayout.LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT))
+            visibility = GONE
+        }
         private val title = context.label("", 15f, bold = true).apply { includeFontPadding = false }
         private val host = context.label("", 12f, R.color.muted).apply { includeFontPadding = false }
         private val selected = ImageView(context).apply {
@@ -375,6 +500,9 @@ internal class TabOverview(
                 gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = maxOf(context.dp(58), title.lineHeight * 2 + host.lineHeight + context.dp(16))
                 setPadding(context.dp(12), context.dp(8), context.dp(10), context.dp(8))
+                addView(faviconPlate, LayoutParams(context.dp(22), context.dp(22)).apply {
+                    marginEnd = context.dp(8)
+                })
                 addView(LinearLayout(context).apply {
                     orientation = VERTICAL
                     title.maxLines = 2
@@ -399,11 +527,35 @@ internal class TabOverview(
                 else -> R.drawable.ic_globe
             })
             title.text = tab.label
+            val urlString = tab.address?.toString()
+            val iconBitmap = if (!tab.isPrivate) iconCache?.get(urlString) else null
+            if (iconBitmap != null) {
+                favicon.setImageBitmap(iconBitmap)
+                val night = (context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                    Configuration.UI_MODE_NIGHT_YES
+                if (night && iconCache?.isDark(urlString) == true) {
+                    faviconPlate.background = context.rounded(Color.parseColor("#E8ECE8"), 4)
+                    val pad = context.dp(2)
+                    faviconPlate.setPadding(pad, pad, pad, pad)
+                } else {
+                    faviconPlate.background = null
+                    faviconPlate.setPadding(0, 0, 0, 0)
+                }
+                faviconPlate.visibility = VISIBLE
+            } else {
+                faviconPlate.visibility = GONE
+            }
             val group = session.tabGroups.firstOrNull { it.id == tab.groupId }
-            val secondary = when {
-                tab.isPrivate -> listOfNotNull(L("Privat", "Private"), tab.host)
-                tab.isPinned -> listOfNotNull(L("Angepinnt", "Pinned"), tab.host?.takeUnless { it == tab.label })
-                else -> listOfNotNull(group?.name, tab.host?.takeUnless { it == tab.label })
+            val badges = buildList {
+                if (tab.isPrivate) add(L("Privat", "Private"))
+                if (tab.isPinned) add(L("Angepinnt", "Pinned"))
+                if (tab.keepsAwake) add(L("Wach", "Awake"))
+                if (tab.muted) add(L("Stumm", "Muted"))
+            }
+            val secondary = buildList {
+                addAll(badges)
+                if (!tab.isPrivate && !tab.isPinned) group?.name?.let(::add)
+                tab.host?.takeUnless { it == tab.label }?.let(::add)
             }
             host.text = secondary.joinToString(" · ")
             host.setTextColor(context.getColor(if (tab.isPrivate) R.color.private_ink else R.color.muted))
@@ -429,7 +581,7 @@ internal class TabOverview(
             }
             close.contentDescription = L("„" + tab.label + "“ schließen", "Close “" + tab.label + "”")
             close.setOnClickListener { onClose(tab) }
-            actionsButton.visibility = if (TabOrder.canPin(tab) || TabOrder.canDuplicate(tab) || hasPeer) VISIBLE else GONE
+            actionsButton.visibility = if (tab.opener == null) VISIBLE else GONE
             actionsButton.contentDescription = L("Tabaktionen für „${tab.label}“", "Tab actions for “${tab.label}”")
             actionsButton.setOnClickListener { showTabActions(it, tab) }
         }

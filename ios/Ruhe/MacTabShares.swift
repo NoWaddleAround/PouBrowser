@@ -1,4 +1,3 @@
-#if os(macOS)
 import SwiftUI
 import UniformTypeIdentifiers
 
@@ -16,6 +15,7 @@ struct MacTabShares: View {
     private var allowedPreview: [URL] { preview.filter(session.allowsRetainingAddress) }
 
     var body: some View {
+        #if os(macOS)
         VStack(alignment: .leading, spacing: 16) {
             Text(L("Tab-Freigaben", "Tab Shares")).font(.headline)
             HStack {
@@ -50,27 +50,109 @@ struct MacTabShares: View {
         }
         .padding(24)
         .frame(width: 530)
-        .onChange(of: session.canShareTabs) { if !session.canShareTabs { dismiss() } }
-        .fileImporter(isPresented: $imports, allowedContentTypes: [.json]) { result in
-            guard session.canShareTabs else { return }
-            if case .failure(let error) = result, (error as? CocoaError)?.code == .userCancelled { return }
-            preview = []
-            if case .success(let file) = result {
-                importFile = file
-                status = L("Tab-Freigabe wird gelesen …", "Reading tab share …")
-            } else {
-                status = L("Die Tab-Freigabe ließ sich nicht öffnen.", "Could not open the tab share.")
+        .modifier(TabSharesFileIO(session: session, imports: $imports, importFile: $importFile,
+                                  exports: $exports, preview: $preview, document: $document,
+                                  exportName: $exportName, status: $status, allowedPreview: allowedPreview))
+        #else
+        NavigationStack {
+            List {
+                Section {
+                    Button(L("Tab-Freigabe öffnen …", "Open Tab Share …"), systemImage: "square.and.arrow.down") {
+                        imports = true
+                    }
+                    .disabled(importFile != nil)
+                    Button(L("Offene Tabs exportieren …", "Export Open Tabs …"), systemImage: "square.and.arrow.up", action: exportTabs)
+                        .disabled(session.tabsForSharing.isEmpty)
+                } footer: {
+                    Text(L("Freigabedateien enthalten Website-Adressen und Pfade. Abfragen und Sprungmarken werden entfernt.",
+                           "Tab share files contain website addresses and paths. Query strings and fragments are removed."))
+                }
+                if !allowedPreview.isEmpty {
+                    Section(L("In „\(session.profileName)“ öffnen", "Open in “\(session.profileName)”")) {
+                        ForEach(allowedPreview, id: \.self) { url in
+                            Text(url.absoluteString).font(.footnote).textSelection(.enabled)
+                        }
+                        Button {
+                            session.openSharedTabs(allowedPreview)
+                            dismiss()
+                        } label: {
+                            Label(L("\(allowedPreview.count) Tabs öffnen", "Open \(allowedPreview.count) Tabs"), systemImage: "plus.square.on.square")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                }
+                if !status.isEmpty {
+                    Section {
+                        Text(status).foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .navigationTitle(L("Tab-Freigaben", "Tab Shares"))
+            .inlineNavigationTitle()
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(L("Fertig", "Done")) { dismiss() }
+                }
             }
         }
-        .task(id: importFile) { if let importFile { await read(importFile) } }
-        .fileExporter(isPresented: $exports, document: document, contentType: .json, defaultFilename: exportName) { result in
-            if case .success = result {
-                status = L("Tab-Freigabe gespeichert.", "Tab share saved.")
-            } else if case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
-                status = L("Die Tab-Freigabe ließ sich nicht speichern.", "Could not save the tab share.")
+        .modifier(TabSharesFileIO(session: session, imports: $imports, importFile: $importFile,
+                                  exports: $exports, preview: $preview, document: $document,
+                                  exportName: $exportName, status: $status, allowedPreview: allowedPreview))
+        #endif
+    }
+
+    private func exportTabs() {
+        guard session.canShareTabs else { return }
+        do {
+            guard let data = try SharedTabFile.snapshot(session.tabsForSharing) else {
+                status = L("Keine exportierbaren Tabs vorhanden.", "No tabs can be exported.")
+                return
             }
-            document = nil
+            document = TabShareDocument(data: data)
+            exportName = SharedTabFile.name(for: UUID())
+            exports = true
+        } catch {
+            status = L("Die Tab-Freigabe ließ sich nicht erstellen.", "Could not create the tab share.")
         }
+    }
+}
+
+private struct TabSharesFileIO: ViewModifier {
+    let session: Session
+    @Binding var imports: Bool
+    @Binding var importFile: URL?
+    @Binding var exports: Bool
+    @Binding var preview: [URL]
+    @Binding var document: TabShareDocument?
+    @Binding var exportName: String
+    @Binding var status: String
+    let allowedPreview: [URL]
+    @Environment(\.dismiss) private var dismiss
+
+    func body(content: Content) -> some View {
+        content
+            .onChange(of: session.canShareTabs) { if !session.canShareTabs { dismiss() } }
+            .fileImporter(isPresented: $imports, allowedContentTypes: [.json]) { result in
+                guard session.canShareTabs else { return }
+                if case .failure(let error) = result, (error as? CocoaError)?.code == .userCancelled { return }
+                preview = []
+                if case .success(let file) = result {
+                    importFile = file
+                    status = L("Tab-Freigabe wird gelesen …", "Reading tab share …")
+                } else {
+                    status = L("Die Tab-Freigabe ließ sich nicht öffnen.", "Could not open the tab share.")
+                }
+            }
+            .task(id: importFile) { if let importFile { await read(importFile) } }
+            .fileExporter(isPresented: $exports, document: document, contentType: .json, defaultFilename: exportName) { result in
+                if case .success = result {
+                    status = L("Tab-Freigabe gespeichert.", "Tab share saved.")
+                } else if case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
+                    status = L("Die Tab-Freigabe ließ sich nicht speichern.", "Could not save the tab share.")
+                }
+                document = nil
+            }
     }
 
     private func read(_ file: URL) async {
@@ -88,21 +170,6 @@ struct MacTabShares: View {
         }
         importFile = nil
     }
-
-    private func exportTabs() {
-        guard session.canShareTabs else { return }
-        do {
-            guard let data = try SharedTabFile.snapshot(session.tabsForSharing) else {
-                status = L("Keine exportierbaren Tabs in diesem Fenster.", "No tabs can be exported from this window.")
-                return
-            }
-            document = TabShareDocument(data: data)
-            exportName = SharedTabFile.name(for: UUID())
-            exports = true
-        } catch {
-            status = L("Die Tab-Freigabe ließ sich nicht erstellen.", "Could not create the tab share.")
-        }
-    }
 }
 
 private struct TabShareDocument: FileDocument {
@@ -112,4 +179,3 @@ private struct TabShareDocument: FileDocument {
     init(configuration: ReadConfiguration) throws { throw CocoaError(.fileReadUnsupportedScheme) }
     func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper { FileWrapper(regularFileWithContents: data) }
 }
-#endif
