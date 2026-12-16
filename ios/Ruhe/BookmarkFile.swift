@@ -2,6 +2,8 @@ import Foundation
 
 /// Netscape HTML exchange, plus the Chromium profile file Brave and Chrome use for bookmarks.
 enum BookmarkFile {
+    private static let maximumBytes = 16 * 1024 * 1024
+
     static func parse(html: String) -> BookmarkCollection {
         let token = /(?is)<!--.*?(?:-->|$)|<h3\b[^>]*>(.*?)<\/h3\s*>|<a\s([^>]*)>(.*?)<\/a\s*>|<dl\b[^>]*>|<\/dl\s*>/
         var levels: [Bool] = []
@@ -76,8 +78,18 @@ enum BookmarkFile {
 
     /// Chrome and Brave store a single profile's bookmarks in an extensionless JSON file.
     static func chromiumFile(_ file: URL) -> BookmarkCollection? {
-        guard let data = read(file),
-              let root = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["roots"] as? [String: Any]
+        read(file).flatMap(parseChromium)
+    }
+
+    static func chromiumProfileFolder(_ folder: URL) -> BookmarkCollection? {
+        guard folder.isFileURL, (try? folder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true,
+              let data = try? SyncFile.read(at: folder.appending(path: "Bookmarks"), maximumBytes: maximumBytes)
+        else { return nil }
+        return parseChromium(data)
+    }
+
+    private static func parseChromium(_ data: Data) -> BookmarkCollection? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["roots"] as? [String: Any]
         else { return nil }
         var found: [Library.Entry] = []
         var folders: [[String]] = []
@@ -103,11 +115,10 @@ enum BookmarkFile {
     }
 
     static func read(_ file: URL) -> Data? {
-        let limit = 16 * 1024 * 1024
         guard (try? file.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true,
               let handle = try? FileHandle(forReadingFrom: file) else { return nil }
         defer { try? handle.close() }
-        guard let data = try? handle.read(upToCount: limit + 1), data.count <= limit else { return nil }
+        guard let data = try? handle.read(upToCount: maximumBytes + 1), data.count <= maximumBytes else { return nil }
         return data
     }
 

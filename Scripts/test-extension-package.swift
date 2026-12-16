@@ -1,4 +1,5 @@
 import Foundation
+import WebKit
 
 @main
 struct TestExtensionPackage {
@@ -64,8 +65,8 @@ struct TestExtensionPackage {
         try file.truncate(atOffset: 129 * 1024 * 1024)
         try file.close()
         try rejected(.tooLarge) { try WebExtensionPackage.preflight(archive) }
-        for path in CommandLine.arguments.dropFirst() {
-            let zip = URL(fileURLWithPath: path)
+        let packagePaths = CommandLine.arguments.dropFirst().map { URL(fileURLWithPath: $0) }
+        for zip in packagePaths where zip.pathExtension == "zip" {
             let prepared = root.appending(path: UUID().uuidString)
             switch zip.deletingPathExtension().lastPathComponent {
             case "size":
@@ -105,7 +106,55 @@ struct TestExtensionPackage {
             let reopened = try await WebExtensionPackage.inspect(nextStart)
             precondition(reopened.displayName == zipped.displayName)
         }
-        print("Extension package file types, links and size limits passed")
+        func fixture(_ name: String) throws -> URL {
+            guard let path = packagePaths.first(where: { $0.lastPathComponent == name + ".crx" }) else {
+                throw CocoaError(.fileNoSuchFile)
+            }
+            return path
+        }
+        let signed = root.appending(path: "signed")
+        let otherSigned = root.appending(path: "other-signer")
+        let rsa = try fixture("rsa")
+        let p256 = try fixture("p256")
+        let signer = try WebExtensionPackage.stage(rsa, at: signed)
+        let original = try await WebExtensionPackage.inspect(signed)
+        precondition(original.displayName == "PouBrowser Test")
+        try WebExtensionPackage.stage(p256, at: otherSigned)
+        let other = try await WebExtensionPackage.inspect(otherSigned)
+        precondition(other.displayName == "PouBrowser Test")
+        let context = WKWebExtensionContext(for: original)
+        let controller = WKWebExtensionController(configuration: .nonPersistent())
+        try controller.load(context)
+        precondition(context.isLoaded)
+        try controller.unload(context)
+
+        let updated = root.appending(path: "signed-update")
+        let updatedSigner = try WebExtensionPackage.stage(fixture("rsa-update"), at: updated, updating: signed)
+        let update = try await WebExtensionPackage.inspect(updated)
+        let review = try WebExtensionUpdateReview(original: original, candidate: update, denied: [],
+                                                  identityVerified: updatedSigner != nil)
+        precondition(signer != nil && signer == updatedSigner && review.newVersion == "2.0")
+        precondition(update.displayName == "Renamed signed extension")
+
+        let rejectedUpdate = root.appending(path: "rejected-update")
+        for name in ["tampered", "wrong-id", "bad-length"] {
+            try rejected(.invalidCRX) { try WebExtensionPackage.stage(fixture(name), at: rejectedUpdate) }
+            precondition(!files.fileExists(atPath: rejectedUpdate.path))
+        }
+        try rejected(.signerChanged) { try WebExtensionPackage.stage(p256, at: rejectedUpdate, updating: signed) }
+        try rejected(.signerChanged) { try WebExtensionPackage.stage(staged, at: rejectedUpdate, updating: signed) }
+        precondition(!files.fileExists(atPath: rejectedUpdate.path))
+        let package = try Data(contentsOf: rsa)
+        let matchingItem = ChromeWebStore.Item(signedID: Data(signer!.prefix(16)))!
+        let wrongItem = ChromeWebStore.Item(id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")!
+        try rejected(.storeProofMissing) {
+            _ = try WebExtensionPackage.stageStore(package, item: matchingItem, at: rejectedUpdate)
+        }
+        try rejected(.storeIdentityMismatch) {
+            _ = try WebExtensionPackage.stageStore(package, item: wrongItem, at: rejectedUpdate)
+        }
+        precondition(!files.fileExists(atPath: rejectedUpdate.path))
+        print("Extension packages, CRX3 signatures and update signer continuity passed")
     }
 
     private static func rejected(_ expected: WebExtensionPackage.ValidationError, _ operation: () throws -> Void) throws {

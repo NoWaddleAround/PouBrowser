@@ -3,8 +3,10 @@ import UniformTypeIdentifiers
 import WebKit
 #if os(macOS)
 import AppKit
+private typealias ExtensionPermissionWindow = NSWindow
 #else
 import UIKit
+private typealias ExtensionPermissionWindow = UIWindow
 #endif
 
 /// Web extensions in the WebExtension format (as in Safari, Chrome and Firefox), added by the user from an unpacked
@@ -20,10 +22,12 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
     @ObservationIgnored private var suggestedShortcuts = [String: [String: ExtensionShortcut]]()
     var settingsError: String?
     @ObservationIgnored private var started = false
-    @ObservationIgnored private var installing = false
+    private(set) var installing = false
     @ObservationIgnored private var packages = [String: URL]()
     @ObservationIgnored private var accessObservers = [String: WebExtensionAccessObserver]()
     private(set) var updatingExtension: String?
+    private(set) var runtimeErrorRevision = 0
+    @ObservationIgnored private var errorObserver: NSObjectProtocol?
     @ObservationIgnored private unowned let profile: BrowserProfile
     private var session: Session? { profile.focusedWindow ?? profile.openWindows.first }
 
@@ -44,6 +48,19 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
         shortcuts = (try? PropertyListDecoder().decode([String: [String: ExtensionShortcut]].self, from: saved)) ?? [:]
         super.init()
         controller.delegate = self
+        errorObserver = NotificationCenter.default.addObserver(
+            forName: WKWebExtensionContext.errorsDidUpdateNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                guard let self, let context = note.object as? WKWebExtensionContext,
+                      self.installed.contains(where: { $0 === context }) else { return }
+                self.runtimeErrorRevision &+= 1
+            }
+        }
+    }
+
+    deinit {
+        if let errorObserver { NotificationCenter.default.removeObserver(errorObserver) }
     }
 
     /// Loads what was installed before. Tabs made earlier get the extensions too: they share the controller.
@@ -71,8 +88,60 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
         }
     }
 
-    /// Copies the picked folder or .zip into the app and loads it; nothing stays behind when it fails.
+    /// Copies the selected package into the app and loads it; nothing stays behind when it fails.
     func install(from picked: URL) async {
+        await install(packageName: picked.lastPathComponent) { staging in
+            _ = try await Task.detached(priority: .userInitiated) { try WebExtensionPackage.stage(picked, at: staging) }.value
+        }
+    }
+
+    func storeItem(for context: WKWebExtensionContext) -> ChromeWebStore.Item? {
+        guard let package = packages[context.uniqueIdentifier] else { return nil }
+        return try? WebExtensionPackage.storeItem(at: package)
+    }
+
+    func install(_ item: ChromeWebStore.Item, from browser: Browser) async {
+        guard browser.session.profile === profile, browser.chromeWebStoreItem == item,
+              let window = browser.webView?.window, window.isKeyWindow else { return }
+        guard !installed.contains(where: { storeItem(for: $0) == item }) else {
+            browser.show(L("Diese Erweiterung ist bereits installiert.", "This extension is already installed."), symbol: "checkmark.circle")
+            return
+        }
+        let revision = browser.navigationRevision
+        await install(packageName: item.id, source: "Chrome Web Store", window: window, stillAllowed: {
+            browser.chromeWebStoreItem == item && browser.navigationRevision == revision
+                && browser.webView?.window === window && window.isKeyWindow
+        }) { staging in
+            let data = try await ChromeWebStore.fetch(item)
+            _ = try await Task.detached(priority: .userInitiated) {
+                try WebExtensionPackage.stageStore(data, item: item, at: staging)
+            }.value
+        }
+    }
+
+    func canUseStore(in session: Session) -> Bool {
+        session.profile === profile && !session.isProfileHidden && !session.current.isPrivate && !session.current.isTemporaryPopup
+    }
+
+    func updateFromStore(_ previous: WKWebExtensionContext, in session: Session) async {
+        #if os(macOS)
+        let window = NSApp.keyWindow
+        #else
+        let window = session.current?.webView?.window
+        #endif
+        guard let item = storeItem(for: previous), canUseStore(in: session), let window else { return }
+        await update(previous, sourceName: "Chrome Web Store", window: window, stillAllowed: {
+            canUseStore(in: session) && window.isKeyWindow
+        }) { stage, package in
+            let data = try await ChromeWebStore.fetch(item)
+            return try await Task.detached(priority: .userInitiated) {
+                try WebExtensionPackage.stageStore(data, item: item, at: stage, updating: package)
+            }.value
+        }
+    }
+
+    private func install(packageName: String, source: String? = nil, window: ExtensionPermissionWindow? = nil,
+                         stillAllowed: () -> Bool = { true }, stage: (URL) async throws -> Void) async {
         guard !installing, updatingExtension == nil else { return }
         installing = true
         defer { installing = false }
@@ -84,20 +153,24 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
             try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
             let staging = folder.appending(path: "." + target.lastPathComponent)
             defer { try? FileManager.default.removeItem(at: staging) }
-            try await Task.detached(priority: .userInitiated) { try WebExtensionPackage.stage(picked, at: staging) }.value
+            try await stage(staging)
             try Task.checkCancellation()
             let extensionToInstall = try await WebExtensionPackage.inspect(staging)
             try Task.checkCancellation()
+            guard stillAllowed() else { return }
             let grants = extensionToInstall.requestedPermissions.map(\.rawValue) + extensionToInstall.allRequestedMatchPatterns.map(\.string)
-            let name = extensionToInstall.displayName ?? picked.lastPathComponent
+            let name = extensionToInstall.displayName ?? packageName
             guard await confirmPermission(
                 title: L("\(name) installieren?", "Install \(name)?"),
                 grants: grants,
                 destinationProfile: profile.displayName,
+                summary: source,
                 diagnostics: extensionToInstall.errors,
-                action: L("Installieren", "Install")
+                action: L("Installieren", "Install"),
+                window: window
             ) else { return }
             try Task.checkCancellation()
+            guard stillAllowed() else { return }
             // A restart must skip the final path until activation and confirmation both succeed.
             try Data().write(to: pending, options: .withoutOverwriting)
             marked = true
@@ -105,6 +178,7 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
             moved = true
             let webExtension = try await WebExtensionPackage.inspect(target)
             try Task.checkCancellation()
+            guard stillAllowed() else { throw CancellationError() }
             guard NSDictionary(dictionary: extensionToInstall.manifest).isEqual(to: webExtension.manifest),
                   extensionToInstall.requestedPermissions == webExtension.requestedPermissions,
                   extensionToInstall.allRequestedMatchPatterns == webExtension.allRequestedMatchPatterns else {
@@ -121,7 +195,7 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
                 session?.log("ERWEITERUNG Installationsreste konnten nicht gelöscht werden: \(error)")
             }
             if error is CancellationError { return }
-            session?.log("ERWEITERUNG Installation gescheitert \(picked.lastPathComponent): \(error)")
+            session?.log("ERWEITERUNG Installation gescheitert \(packageName): \(error)")
             session?.current.show(L("Keine gültige Erweiterung: ", "Not a valid extension: ") + error.localizedDescription,
                                  symbol: "exclamationmark.triangle.fill", lasting: true)
             settingsError = error.localizedDescription
@@ -129,6 +203,16 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
     }
 
     func update(_ previous: WKWebExtensionContext, from picked: URL) async {
+        await update(previous, sourceName: picked.lastPathComponent) { stage, package in
+            try await Task.detached(priority: .userInitiated) {
+                try WebExtensionPackage.stage(picked, at: stage, updating: package)
+            }.value
+        }
+    }
+
+    private func update(_ previous: WKWebExtensionContext, sourceName: String, window: ExtensionPermissionWindow? = nil,
+                        stillAllowed: () -> Bool = { true },
+                        stage: (URL, URL) async throws -> Data?) async {
         let identifier = previous.uniqueIdentifier
         guard !installing, updatingExtension == nil,
               installed.contains(where: { $0 === previous }), let package = packages[identifier] else { return }
@@ -138,26 +222,33 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
         var retainCandidate = false
         defer { if !retainCandidate { try? FileManager.default.removeItem(at: slot.candidate) } }
         do {
-            let stage = slot.candidate
-            try await Task.detached(priority: .userInitiated) { try WebExtensionPackage.stage(picked, at: stage) }.value
+            let signer = try await stage(slot.candidate, package)
             try Task.checkCancellation()
-            let candidate = try await WebExtensionPackage.inspect(stage)
+            let candidate = try await WebExtensionPackage.inspect(slot.candidate)
             try Task.checkCancellation()
+            guard stillAllowed() else { return }
             #if os(iOS)
             guard !candidate.hasPersistentBackgroundContent else { throw WebExtensionUpdateReview.Failure.persistentBackground }
             #endif
             let review = try WebExtensionUpdateReview(original: previous.webExtension, candidate: candidate,
-                                                      denied: Set(denied[identifier] ?? []))
+                                                      denied: Set(denied[identifier] ?? []), identityVerified: signer != nil)
+            if try WebExtensionPackage.storeItem(at: package) != nil,
+               !ChromeWebStore.isNewer(review.newVersion, than: review.oldVersion) {
+                settingsError = L("Der Chrome Web Store bietet keine neuere Version an.",
+                                  "The Chrome Web Store offers no newer version.")
+                return
+            }
             let name = Self.name(of: previous)
-            var summary = "Version \(review.oldVersion) → \(review.newVersion)\n\(picked.lastPathComponent)"
+            var summary = "Version \(review.oldVersion) → \(review.newVersion)\n\(sourceName)"
             if !review.removedGrants.isEmpty {
                 summary += "\n\n" + L("Entfallende Berechtigungen", "Removed permissions") + "\n" + review.removedGrants.joined(separator: "\n")
             }
             guard await confirmPermission(title: L("\(name) aktualisieren?", "Update \(name)?"),
                                           grants: review.addedGrants, destinationProfile: profile.displayName,
                                           summary: summary, diagnostics: candidate.errors,
-                                          action: L("Aktualisieren", "Update")) else { return }
+                                          action: L("Aktualisieren", "Update"), window: window) else { return }
             try Task.checkCancellation()
+            guard stillAllowed() else { return }
             guard let index = installed.firstIndex(where: { $0 === previous }) else {
                 throw WebExtensionUpdateReview.Failure.unavailable
             }
@@ -413,7 +504,8 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
     }
 
     private func confirmPermission(title: String, grants: [String], destinationProfile: String? = nil,
-                                   summary: String? = nil, diagnostics: [Error] = [], action: String) async -> Bool {
+                                   summary: String? = nil, diagnostics: [Error] = [], action: String,
+                                   window permissionWindow: ExtensionPermissionWindow? = nil) async -> Bool {
         var message = grants.isEmpty
             ? L("Die Erweiterung fordert keine zusätzlichen Berechtigungen an.", "The extension requests no additional permissions.")
             : grants.sorted().joined(separator: "\n")
@@ -429,7 +521,7 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
                                      "WebKit reports \(diagnostics.count) compatibility issues.") + "\n" + details.joined(separator: "\n")
         }
         #if os(macOS)
-        guard let window = NSApp.keyWindow, window.attachedSheet == nil else { return false }
+        guard let window = permissionWindow ?? NSApp.keyWindow, window.attachedSheet == nil else { return false }
         let alert = NSAlert()
         alert.messageText = title
         alert.informativeText = message
@@ -460,6 +552,7 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
                              optionalAccess: WebExtensionOptionalAccess) -> (WKWebExtensionContext, [String: ExtensionShortcut]) {
         let context = WKWebExtensionContext(for: webExtension)
         context.uniqueIdentifier = identifier
+        context.hasAccessToPrivateData = false
         var suggestions = [String: ExtensionShortcut]()
         for command in context.commands {
             if let suggestion = ExtensionShortcut(key: command.activationKey, modifiers: command.modifierFlags) {
@@ -565,7 +658,7 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
     // Optional permissions are requested when an extension needs them.
     func webExtensionController(_ controller: WKWebExtensionController, promptForPermissions permissions: Set<WKWebExtension.Permission>,
                                 in tab: (any WKWebExtensionTab)?, for extensionContext: WKWebExtensionContext) async -> (Set<WKWebExtension.Permission>, Date?) {
-        return (await approve(permissions.map(\.rawValue), for: extensionContext) ? permissions : [], nil)
+        return (await approve(permissions.map(\.rawValue), in: tab, for: extensionContext) ? permissions : [], nil)
     }
 
     func webExtensionController(_ controller: WKWebExtensionController, promptForPermissionToAccess urls: Set<URL>,
@@ -581,20 +674,41 @@ final class Extensions: NSObject, WKWebExtensionControllerDelegate {
             parts?.fragment = nil
             return parts?.string ?? url.scheme ?? ""
         }
-        return (await approve(locations, for: extensionContext) ? eligible : [], nil)
+        return (await approve(locations, in: tab, for: extensionContext) ? eligible : [], nil)
     }
 
     func webExtensionController(_ controller: WKWebExtensionController, promptForPermissionMatchPatterns matchPatterns: Set<WKWebExtension.MatchPattern>,
                                 in tab: (any WKWebExtensionTab)?, for extensionContext: WKWebExtensionContext) async -> (Set<WKWebExtension.MatchPattern>, Date?) {
-        return (await approve(matchPatterns.map(\.string), for: extensionContext) ? matchPatterns : [], nil)
+        return (await approve(matchPatterns.map(\.string), in: tab, for: extensionContext) ? matchPatterns : [], nil)
     }
 
-    private func approve(_ grants: [String], for context: WKWebExtensionContext) async -> Bool {
+    private func approve(_ grants: [String], in requestedTab: (any WKWebExtensionTab)?,
+                         for context: WKWebExtensionContext) async -> Bool {
         guard updatingExtension != context.uniqueIdentifier, !grants.isEmpty, context.isLoaded,
               grants.allSatisfy({ isAllowed($0, in: context) }) else { return false }
         let name = Self.name(of: context)
+        let candidate = requestedTab != nil ? requestedTab as? Browser : session?.current
+        #if os(macOS)
+        guard let tab = candidate, let window = tab.session.nativeWindow else { return false }
+        #else
+        guard let tab = candidate, let window = tab.webView?.window else { return false }
+        #endif
+        let revision = tab.navigationRevision
+        func isCurrent() -> Bool {
+            #if os(macOS)
+            let activeWindow = tab.session.nativeWindow === window && window.isKeyWindow
+            #else
+            let activeWindow = tab.webView?.window === window && window.windowScene?.activationState == .foregroundActive
+            #endif
+            return tab.session.profile === profile && activeWindow
+                && tab.session.current === tab && !tab.isPrivate && !tab.isTemporaryPopup
+                && !tab.session.isProfileHidden && tab.navigationRevision == revision
+        }
+        guard isCurrent() else { return false }
         let approved = await confirmPermission(title: L("\(name) fragt Zugriff an", "\(name) requests access"),
-                                               grants: grants, action: L("Erlauben", "Allow"))
+                                               grants: grants, destinationProfile: profile.displayName,
+                                               action: L("Erlauben", "Allow"), window: window)
+        guard isCurrent() else { return false }
         return approved && context.isLoaded && updatingExtension != context.uniqueIdentifier &&
             grants.allSatisfy { isAllowed($0, in: context) }
     }

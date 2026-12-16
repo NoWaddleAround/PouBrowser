@@ -6,6 +6,14 @@ enum ChromiumHistory {
     private static let windowsEpoch: Int64 = 11_644_473_600_000_000
     private static let signature = Data("SQLite format 3\0".utf8)
 
+    static func read(profileFolder: URL, including: (URL) -> Bool = { _ in true }) throws -> [Library.Entry] {
+        guard profileFolder.isFileURL,
+              try profileFolder.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        return try read(profileFolder.appending(path: "History", directoryHint: .notDirectory), including: including)
+    }
+
     static func read(_ file: URL, including: (URL) -> Bool = { _ in true }) throws -> [Library.Entry] {
         try Task.checkCancellation()
         guard var bytes = try SyncFile.read(at: file, maximumBytes: maximumFileBytes),

@@ -80,7 +80,7 @@
         if (!node) return;
         contextNode = node;
         contextID++;
-        if (!android && !event.shiftKey && event.cancelable && !picking) {
+        if (!android && !event.shiftKey && event.cancelable && !event.defaultPrevented && !picking) {
             const menu = window.webkit.messageHandlers.browserContextMenu;
             if (menu) {
                 const link = path.find(element => element.localName === 'a' || element.localName === 'area');
@@ -108,7 +108,7 @@
             }
         }
         report('context');
-    }, true);
+    }, false); // Bubble phase lets page context menus (e.g. YouTube) call preventDefault() first.
 
     if (!android && window === window.top) {
         addEventListener('copy', event => {

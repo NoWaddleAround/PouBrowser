@@ -6,10 +6,13 @@ trap 'find "$scratch" -depth -delete' EXIT
 mkdir "$scratch/fixtures"
 
 python3 - "$scratch" <<'PY'
+import hashlib
 import io
+import json
 from pathlib import Path
 import stat
 import struct
+import subprocess
 import sys
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 import zlib
@@ -31,6 +34,50 @@ with ZipFile(scratch / "cp437.zip", "w", ZIP_DEFLATED) as archive:
     for path in files:
         archive.write(path, path.name)
     archive.writestr(DOSName("assets/café.txt"), "dummy")
+
+def varint(number):
+    encoded = bytearray()
+    while number >= 128:
+        encoded.append((number & 127) | 128)
+        number >>= 7
+    return bytes(encoded) + bytes([number])
+
+def field(number, data):
+    return varint(number * 8 + 2) + varint(len(data)) + data
+
+def crx(name, algorithm, proof_field):
+    key = scratch / f"{name}.pem"
+    parameters = ["-pkeyopt", "rsa_keygen_bits:2048"] if algorithm == "RSA" else ["-pkeyopt", "ec_paramgen_curve:prime256v1"]
+    subprocess.run(["openssl", "genpkey", "-algorithm", algorithm, *parameters, "-out", key],
+                   check=True, stderr=subprocess.DEVNULL)
+    public = subprocess.check_output(["openssl", "pkey", "-in", key, "-pubout", "-outform", "DER"])
+    extension_id = hashlib.sha256(public).digest()[:16]
+    archive = (scratch / "stored.zip").read_bytes()
+
+    def package(signed_id, archive):
+        signed = field(1, signed_id)
+        message = b"CRX3 SignedData\0" + struct.pack("<I", len(signed)) + signed + archive
+        signature = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key], input=message)
+        header = field(proof_field, field(1, public) + field(2, signature)) + field(10000, signed)
+        return b"Cr24" + struct.pack("<II", 3, len(header)) + header + archive
+
+    valid = package(extension_id, archive)
+    (scratch / f"{name}.crx").write_bytes(valid)
+    if name == "rsa":
+        (scratch / "tampered.crx").write_bytes(valid[:-1] + bytes([valid[-1] ^ 1]))
+        (scratch / "wrong-id.crx").write_bytes(package(bytes([extension_id[0] ^ 1]) + extension_id[1:], archive))
+        (scratch / "bad-length.crx").write_bytes(valid[:8] + b"\xff" * 4 + valid[12:])
+        renamed = io.BytesIO()
+        with ZipFile(renamed, "w", ZIP_STORED) as update:
+            manifest = json.loads((fixture / "manifest.json").read_text())
+            update.writestr("manifest.json", json.dumps(dict(manifest, name="Renamed signed extension", version="2.0")))
+            for path in files:
+                if path.name != "manifest.json":
+                    update.write(path, path.name)
+        (scratch / "rsa-update.crx").write_bytes(package(extension_id, renamed.getvalue()))
+
+crx("rsa", "RSA", 2)
+crx("p256", "EC", 3)
 
 with ZipFile(scratch / "unicode-field.zip", "w", ZIP_DEFLATED) as archive:
     for path in files:
@@ -97,5 +144,6 @@ PY
 
 xcrun swiftc -parse-as-library -module-cache-path "$scratch" \
     ios/Ruhe/Language.swift ios/Ruhe/WebExtensionPackage.swift ios/Ruhe/WebExtensionZIP.swift \
+    ios/Ruhe/WebExtensionCRX.swift ios/Ruhe/WebExtensionUpdate.swift ios/Ruhe/ChromeWebStore.swift \
     Scripts/test-extension-package.swift -o "$scratch/test"
-env -i PATH=/usr/bin:/bin HOME="$scratch" TMPDIR="$scratch/fixtures" "$scratch/test" "$scratch/"*.zip
+env -i PATH=/usr/bin:/bin HOME="$scratch" TMPDIR="$scratch/fixtures" "$scratch/test" "$scratch/"*.zip "$scratch/"*.crx

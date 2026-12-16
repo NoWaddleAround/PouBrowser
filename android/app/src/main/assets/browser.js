@@ -68,4 +68,20 @@
         try { report.postMessage(JSON.stringify({ popup: new URL(url || 'about:blank', location.href).href })); } catch (_) {}
         return decoy;
     };
+
+    if (matchMedia('(hover: hover)').matches) {
+        let lastHover = '';
+        const setHover = href => {
+            const next = href || '';
+            if (next === lastHover) return;
+            lastHover = next;
+            try { window.PouBrowser?.hover?.(next); } catch (_) {}
+        };
+        const linkHref = target => target instanceof Element ? (target.closest('a[href]')?.href || '') : '';
+        addEventListener('pointerover', event => setHover(linkHref(event.target)), true);
+        addEventListener('pointerout', event => {
+            if (!(event.relatedTarget instanceof Element) || !event.relatedTarget.closest('a[href]')) setHover('');
+        }, true);
+        addEventListener('focusin', event => setHover(linkHref(event.target)), true);
+    }
 })();

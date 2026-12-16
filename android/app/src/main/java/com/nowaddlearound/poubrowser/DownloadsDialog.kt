@@ -13,9 +13,11 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.BaseAdapter
+import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.PopupMenu
 import android.widget.ProgressBar
 import android.widget.Toast
 
@@ -30,6 +32,7 @@ internal class DownloadsDialog(
     private var lastRows: List<Pair<DownloadState, DownloadProgress?>> = emptyList()
     private var dialog: AlertDialog? = null
     private var itemDialog: AlertDialog? = null
+    private var clearButton: Button? = null
     private val rows = Rows()
     private val update = object : Runnable {
         override fun run() {
@@ -39,7 +42,7 @@ internal class DownloadsDialog(
         }
     }
 
-    fun show() {
+    fun show(onPickFolder: (() -> Unit)? = null) {
         val list = ListView(activity).apply {
             adapter = rows
             setOnItemClickListener { _, _, index, _ ->
@@ -57,22 +60,112 @@ internal class DownloadsDialog(
             gravity = Gravity.CENTER
             minimumHeight = activity.dp(104)
         }
-        val content = FrameLayout(activity).apply {
+        val listFrame = FrameLayout(activity).apply {
             addView(list, FrameLayout.LayoutParams(-1, -2))
             addView(empty, FrameLayout.LayoutParams(-1, -2))
         }
         list.emptyView = empty
+
+        val divider = View(activity).apply {
+            setBackgroundColor(activity.getColor(R.color.line))
+        }
+        val actionBar = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(activity.getColor(R.color.panel))
+            setPadding(activity.dp(12), activity.dp(8), activity.dp(12), activity.dp(8))
+        }
+        lateinit var folderButton: Button
+        folderButton = activity.actionLabel(L("Ordner", "Folder"), primary = false) {
+            showFolderMenu(folderButton, onPickFolder)
+        }
+        actionBar.addView(folderButton)
+        actionBar.addView(View(activity), LinearLayout.LayoutParams(0, 1, 1f))
+        if (!isPrivate) {
+            val clear = activity.actionLabel(L("Verlauf leeren …", "Clear history …"), primary = false) {
+                confirmClearHistory()
+            }
+            clearButton = clear
+            actionBar.addView(clear)
+            updateClearButton()
+        } else {
+            clearButton = null
+        }
+
+        val content = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(listFrame, LinearLayout.LayoutParams(-1, -2))
+            addView(divider, LinearLayout.LayoutParams(-1, activity.dp(1)))
+            addView(actionBar, LinearLayout.LayoutParams(-1, -2))
+        }
         dialog = AlertDialog.Builder(activity)
             .setTitle(if (isPrivate) L("Private Downloads", "Private downloads") else L("Downloads", "Downloads"))
             .setView(content)
-            .setNeutralButton(L("Systemordner", "System Downloads")) { _, _ ->
-                runCatching { activity.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
-                    .onFailure { toast(L("Keine Downloads-App auf diesem Gerät", "No downloads app on this device")) }
-            }
             .setPositiveButton(L("Fertig", "Done"), null)
-            .setOnDismissListener { main.removeCallbacks(update) }
+            .setOnDismissListener {
+                main.removeCallbacks(update)
+                clearButton = null
+            }
             .create().also(::showWindow)
         update.run()
+    }
+
+    private fun showFolderMenu(anchor: View, onPickFolder: (() -> Unit)?) {
+        val menu = PopupMenu(activity, anchor)
+        val openId = 1
+        val pickId = 2
+        val resetId = 3
+        menu.menu.add(0, openId, 0, L("Ordner öffnen", "Open folder"))
+        if (!isPrivate && onPickFolder != null) {
+            menu.menu.add(0, pickId, 1, L("Ordner auswählen …", "Choose folder …"))
+        }
+        if (!isPrivate && downloads.preferredFolderUri != null) {
+            menu.menu.add(0, resetId, 2, L("Standardordner verwenden", "Use default folder"))
+        }
+        menu.setOnMenuItemClickListener { item ->
+            when (item.itemId) {
+                openId -> openFolder()
+                pickId -> onPickFolder?.invoke()
+                resetId -> {
+                    downloads.resetFolder()
+                    toast(L("Standard-Downloadordner aktiv", "Using default downloads folder"))
+                }
+            }
+            true
+        }
+        menu.show()
+    }
+
+    private fun openFolder() {
+        val custom = if (!isPrivate) downloads.preferredFolderUri else null
+        val openedCustom = custom != null && runCatching {
+            activity.startActivity(
+                Intent(Intent.ACTION_VIEW, custom).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION),
+            )
+        }.isSuccess
+        if (!openedCustom) {
+            runCatching { activity.startActivity(Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)) }
+                .onFailure { toast(L("Keine Downloads-App auf diesem Gerät", "No downloads app on this device")) }
+        }
+    }
+
+    private fun confirmClearHistory() {
+        itemDialog = AlertDialog.Builder(activity)
+            .setTitle(L("Download-Verlauf leeren?", "Clear download history?"))
+            .setMessage(L("Gespeicherte Dateien bleiben auf dem Gerät erhalten.", "Saved files stay on your device."))
+            .setPositiveButton(L("Leeren", "Clear")) { _, _ ->
+                downloads.clearCompletedHistory()
+                refresh()
+            }
+            .setNegativeButton(L("Abbrechen", "Cancel"), null)
+            .create().also(::showWindow)
+    }
+
+    private fun updateClearButton() {
+        val button = clearButton ?: return
+        val hasCompleted = items.any { it.state == DownloadState.COMPLETE }
+        button.isEnabled = hasCompleted
+        button.alpha = if (hasCompleted) 1f else 0.45f
     }
 
     fun dismiss() {
@@ -90,6 +183,7 @@ internal class DownloadsDialog(
         items = updated
         lastRows = state
         rows.notifyDataSetChanged()
+        updateClearButton()
     }
 
     private fun actions(item: MediaDownloads.Item) {

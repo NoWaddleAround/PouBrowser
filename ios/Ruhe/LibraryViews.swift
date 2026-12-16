@@ -2,97 +2,147 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 /// An empty tab: favourites (bookmarks, or the most visited pages) as tiles.
-struct StartPage: View {
+struct StartPage: View, Equatable {
     let library: Library
     let status: String
     let isPrivate: Bool
     let open: (URL) -> Void
     let search: (String) -> Void
     let openInNewTab: (URL) -> Void
+    var activeTabID: UUID?
     @State private var input = ""
     @State private var editsShortcuts = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.library === rhs.library && lhs.status == rhs.status && lhs.isPrivate == rhs.isPrivate && lhs.activeTabID == rhs.activeTabID
+    }
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 18) {
-                Image(systemName: isPrivate ? "eye.slash.fill" : "globe")
-                    .font(.system(size: 36, weight: .light))
-                    .foregroundStyle(isPrivate ? Color.purple : Color.accentColor)
-                    .accessibilityHidden(true)
-                Text(isPrivate ? L("Privater Tab", "Private Tab") : "PouBrowser")
-                    .font(.largeTitle.weight(.semibold))
-                    .accessibilityAddTraits(.isHeader)
-                HStack(spacing: 10) {
-                    Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
-                    TextField(L("Adresse oder Suche", "Address or search"), text: $input)
-                        .textFieldStyle(.plain)
-                        .onSubmit { search(input) }
-                    Button(L("Öffnen", "Open"), systemImage: "arrow.right") { search(input) }
-                        .labelStyle(.iconOnly)
-                        .buttonStyle(.borderless)
-                        .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-                .padding(12)
-                .background(Color.browserControlFill, in: .rect(cornerRadius: 10))
-                .overlay { RoundedRectangle(cornerRadius: 10).strokeBorder(Color.browserSeparator) }
-                .frame(maxWidth: 480)
-            }
-            .padding(.horizontal, 24)
-            .padding(.top, 56)
-            .padding(.bottom, 12)
-            .frame(maxWidth: .infinity)
-            if !isPrivate, library.showsStartPageShortcuts {
-                VStack(alignment: .leading, spacing: 20) {
-                    HStack {
-                        Text(L("Schnellzugriff", "Shortcuts")).font(.headline)
-                        Spacer()
-                        Button(L("Bearbeiten", "Edit"), systemImage: "slider.horizontal.3") { editsShortcuts = true }
-                    }
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 80, maximum: 100), spacing: 12)], spacing: 20) {
-                        ForEach(library.startPageShortcuts.map(\.entry), id: \.self) { entry in
-                            Button { open(entry.url) } label: { Tile(entry: entry, icon: library.icon(for: entry.url)) }
-                                .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button(L("In neuem Tab öffnen", "Open in New Tab"), systemImage: "plus.square") { openInNewTab(entry.url) }
-                                    Button(L("Adresse kopieren", "Copy Address"), systemImage: "link") {
-                                        copyToClipboard(entry.url.absoluteString)
-                                    }
-                                }
-                        }
-                    }
-                }
-                .padding(24)
-                .frame(maxWidth: 640)
-                .frame(maxWidth: .infinity)
-            }
-            Label(status, systemImage: "shield.lefthalf.filled")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 24)
-                .padding(.bottom, 24)
+            VStack { startContent }
         }
         .background(Color.browserBackground)
+        .onChange(of: activeTabID) {
+            input = ""
+            editsShortcuts = false
+        }
         .sheet(isPresented: $editsShortcuts) { StartPageShortcuts(library: library) }
         .onChange(of: library.showsStartPageShortcuts) { _, isVisible in
             if !isVisible { editsShortcuts = false }
         }
     }
 
+    @ViewBuilder private var startContent: some View {
+        VStack(spacing: 18) {
+            Image(systemName: isPrivate ? "eye.slash.fill" : "globe")
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(isPrivate ? Color.purple : Color.accentColor)
+                .accessibilityHidden(true)
+            Text(isPrivate ? L("Privater Tab", "Private Tab") : "PouBrowser")
+                .font(.largeTitle.weight(.semibold))
+                .accessibilityAddTraits(.isHeader)
+            HStack(spacing: 8) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary).accessibilityHidden(true)
+                TextField(L("Adresse oder Suche", "Address or search"), text: $input)
+                    .textFieldStyle(.plain)
+                    .browserInputWithoutCapitalization()
+                    #if os(iOS)
+                    .keyboardType(.webSearch)
+                    #endif
+                    .autocorrectionDisabled()
+                    .submitLabel(.go)
+                    .onSubmit { search(input) }
+                Button(L("Öffnen", "Open"), systemImage: "arrow.right") { search(input) }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
+                    #if os(iOS)
+                    .frame(minWidth: 36, minHeight: 36)
+                    .contentShape(.rect)
+                    #endif
+                    .disabled(input.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            #if os(iOS)
+            .frame(minHeight: 44)
+            #endif
+            .background(Color.browserControlFill, in: .rect(cornerRadius: 12))
+            .overlay { RoundedRectangle(cornerRadius: 12).strokeBorder(Color.browserSeparator.opacity(0.6)) }
+            .frame(maxWidth: 480)
+        }
+        .padding(.horizontal, 24)
+        .padding(.top, 48)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        if !isPrivate, library.showsStartPageShortcuts {
+            VStack(alignment: .leading, spacing: 16) {
+                HStack {
+                    Text(L("Schnellzugriff", "Shortcuts")).font(.headline)
+                    Spacer()
+                    Button(L("Bearbeiten", "Edit"), systemImage: "slider.horizontal.3") { editsShortcuts = true }
+                }
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: 80, maximum: 100), spacing: 12)], spacing: 20) {
+                    ForEach(library.startPageShortcuts.map(\.entry), id: \.self) { entry in
+                        let darkIcon = colorScheme == .dark && library.isDarkIcon(for: entry.url)
+                        Button { open(entry.url) } label: { Tile(entry: entry, icon: library.icon(for: entry.url), darkIcon: darkIcon) }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(L("In neuem Tab öffnen", "Open in New Tab"), systemImage: "plus.square") { openInNewTab(entry.url) }
+                                Button(L("Adresse kopieren", "Copy Address"), systemImage: "link") {
+                                    copyToClipboard(entry.url.absoluteString)
+                                }
+                            }
+                    }
+                }
+            }
+            .padding(24)
+            .frame(maxWidth: 640)
+            .frame(maxWidth: .infinity)
+        }
+        if isPrivate {
+            VStack(spacing: 8) {
+                Text(L("Besuchte Seiten, Cookies und Suchanfragen werden nach dem Schließen verworfen.",
+                       "Visited pages, cookies, and searches are discarded when closed."))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                #if os(macOS)
+                HStack(spacing: 8) {
+                    MacKeycap("⌘T")
+                    MacKeycap("⌘⇧N")
+                    MacKeycap("⌘W")
+                }
+                #endif
+            }
+            .padding(.horizontal, 24)
+            .padding(.bottom, 12)
+        }
+        Label(status, systemImage: "shield.lefthalf.filled")
+            .font(.footnote.monospacedDigit())
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 24)
+            .padding(.bottom, 24)
+    }
+
     private struct Tile: View {
         let entry: Library.Entry
         let icon: BrowserImage?
+        var darkIcon = false
 
         var body: some View {
             VStack(spacing: 8) {
                 Group {
                     if let icon {
                         Image(browserImage: icon).resizable().scaledToFit().frame(width: 28, height: 28)
+                            .padding(darkIcon ? 3 : 0)
+                            .background(darkIcon ? Color.white.opacity(0.12) : .clear, in: .rect(cornerRadius: 6))
                     } else {
                         Text(entry.site.prefix(1).uppercased()).font(.title2.weight(.semibold)).foregroundStyle(.white)
                     }
                 }
                 .frame(width: 56, height: 56)
-                .background(icon == nil ? Self.colour(for: entry.site) : Color.browserControlFill, in: .rect(cornerRadius: 14))
+                .background(icon == nil ? Self.colour(for: entry.site) : Color.browserControlFill, in: .rect(cornerRadius: 12))
                 Text(entry.title)
                     .font(.caption)
                     .lineLimit(2)
@@ -187,37 +237,133 @@ private struct StartPageShortcuts: View {
 struct SuggestionList: View {
     let entries: [Library.Entry]
     let library: Library
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    var selected: URL? = nil
+    var openTabs: Set<URL> = []
+    var calculation: String? = nil
+    var copyCalculation: ((String) -> Void)? = nil
     let open: (URL) -> Void
+
+    private var rowMinHeight: CGFloat {
+        #if os(macOS)
+        32
+        #else
+        44
+        #endif
+    }
 
     var body: some View {
         VStack(spacing: 0) {
+            if let calculation {
+                Button { copyCalculation?(calculation) } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "equal.square")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 20)
+                            .accessibilityHidden(true)
+                        Text("= \(calculation)")
+                            .font(.body.weight(.medium).monospacedDigit())
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        Text(L("Kopieren", "Copy")).font(.caption).foregroundStyle(.secondary)
+                        #if os(macOS)
+                        MacKeycap("↩")
+                        #endif
+                    }
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: rowMinHeight)
+                    .background(selected == nil ? Color.accentColor.opacity(0.12) : .clear, in: .rect(cornerRadius: 10))
+                    .contentShape(.rect)
+                }
+                .buttonStyle(.plain)
+                if !entries.isEmpty { Divider().padding(.horizontal, 8).padding(.vertical, 2) }
+            }
             ForEach(entries, id: \.self) { entry in
                 Button { open(entry.url) } label: {
                     HStack(spacing: 12) {
-                        Image(systemName: library.isBookmarked(entry.url) ? "star.fill" : "clock")
-                            .foregroundStyle(.secondary)
-                            .frame(width: 20)
+                        Group {
+                            if let icon = library.icon(for: entry.url) {
+                                let dark = colorScheme == .dark && library.isDarkIcon(for: entry.url)
+                                Image(browserImage: icon).resizable().scaledToFit().frame(width: 16, height: 16)
+                                    .padding(dark ? 1.5 : 0)
+                                    .background(dark ? Color.white.opacity(0.12) : .clear, in: .rect(cornerRadius: 4))
+                            } else {
+                                Image(systemName: symbol(for: entry.url))
+                            }
+                        }
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20)
+                        .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(entry.title).lineLimit(1)
                             Text(Library.bare(entry.url)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                         }
                         Spacer(minLength: 0)
+                        if openTabs.contains(entry.url) {
+                            Text(L("Zu Tab wechseln", "Switch to Tab")).font(.caption).foregroundStyle(.secondary)
+                        }
+                        #if os(macOS)
+                        if entry.url == selected {
+                            MacKeycap("↩")
+                        }
+                        #endif
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 9)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .frame(minHeight: rowMinHeight)
+                    .background(entry.url == selected ? Color.accentColor.opacity(0.18) : .clear, in: .rect(cornerRadius: 10))
                     .contentShape(.rect)
                 }
                 .buttonStyle(.plain)
-                if entry != entries.last { Divider().padding(.leading, 46) }
+                .accessibilityValue(entry.url == selected ? L("Ausgewählt", "Selected") : "")
+                if entry != entries.last { Divider().padding(.leading, 44) }
             }
         }
-        .background(.regularMaterial, in: .rect(cornerRadius: 12))
+        .padding(6)
+        .background {
+            if reduceTransparency {
+                RoundedRectangle(cornerRadius: 16).fill(Color.browserSecondaryBackground)
+            } else {
+                RoundedRectangle(cornerRadius: 16).fill(.regularMaterial)
+            }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 16)
+                .strokeBorder(Color.browserSeparator.opacity(0.45), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
         .shadow(color: .black.opacity(0.15), radius: 12, y: 4)
         .frame(maxWidth: 640)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
     }
+
+    private func symbol(for url: URL) -> String {
+        if openTabs.contains(url) { return "rectangle.on.rectangle" }
+        return library.isBookmarked(url) ? "star.fill" : "clock"
+    }
 }
+
+#if os(macOS)
+/// Subtle SF Mono keyboard-shortcut badge used sparingly as PouBrowser's visual signature.
+struct MacKeycap: View {
+    let label: String
+
+    init(_ label: String) { self.label = label }
+
+    var body: some View {
+        Text(label)
+            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 2)
+            .background(Color.primary.opacity(0.05), in: .rect(cornerRadius: 4))
+            .overlay(RoundedRectangle(cornerRadius: 4).strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+            .accessibilityHidden(true)
+    }
+}
+#endif
 
 /// Bookmarks and history, with a filter. Tap opens in the current tab; swipe or right-click removes.
 struct LibraryView: View {
@@ -231,7 +377,16 @@ struct LibraryView: View {
     @State private var historyRange = HistoryRange.hour
     @State private var filter = ""
     @State private var imports = false
-    @State private var isHistoryFile = false
+    private enum ImportSource {
+        case bookmarks, bookmarkFolder, historyFile, historyFolder
+
+        var allowedTypes: [UTType] {
+            self == .bookmarkFolder || self == .historyFolder ? [.folder] : [.html, .data]
+        }
+
+        var isHistory: Bool { self == .historyFile || self == .historyFolder }
+    }
+    @State private var importSource = ImportSource.bookmarks
     @State private var explainsHistoryImport = false
     @State private var historyImport: Task<Void, Never>?
     @State private var exports = false
@@ -248,9 +403,7 @@ struct LibraryView: View {
     }
 
     private var library: Library { session.library }
-    private var canChangeHistory: Bool {
-        !session.isProfileHidden && session.current?.isPrivate == false && session.current?.isTemporaryPopup == false
-    }
+    private var canChangeProfileLibrary: Bool { session.hasVisibleRegularTab }
     private var needle: String { filter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
 
     private var childFolders: [String] {
@@ -259,12 +412,10 @@ struct LibraryView: View {
     }
 
     private var rows: [Library.Entry] {
+        guard !showsHistory || canChangeProfileLibrary else { return [] }
         let all = showsHistory ? library.history : library.bookmarks
         if needle.isEmpty { return showsHistory ? all : all.filter { $0.folderPath == folder } }
-        return all.filter {
-            $0.title.lowercased().contains(needle) || Library.bare($0.url).contains(needle)
-                || $0.folderPath.contains { $0.lowercased().contains(needle) }
-        }
+        return all.filter { $0.matchesLibrarySearch(needle) }
     }
 
     var body: some View {
@@ -342,98 +493,73 @@ struct LibraryView: View {
             }
             .searchable(text: $filter, prompt: L("Suchen", "Search"))
             .inlineNavigationTitle()
+            #if os(macOS)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                if canChangeProfileLibrary {
+                    libraryModePicker
+                        .frame(maxWidth: .infinity)
+                        .padding(8)
+                        .background(.bar)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                VStack(spacing: 0) {
+                    Divider()
+                    HStack {
+                        if showsHistory { historyActions } else { bookmarkActions }
+                        Spacer()
+                    }
+                    .padding(12)
+                }
+                .background(.bar)
+            }
+            #endif
             .toolbar {
+                #if os(iOS)
                 ToolbarItem(placement: .principal) {
-                    Picker(L("Ansicht", "View"), selection: $showsHistory) {
-                        Text(L("Lesezeichen", "Bookmarks")).tag(false)
-                        Text(L("Verlauf", "History")).tag(true)
+                    if canChangeProfileLibrary {
+                        libraryModePicker
+                    } else {
+                        Text(L("Lesezeichen", "Bookmarks")).font(.headline)
                     }
-                    .pickerStyle(.segmented)
-                    .fixedSize()
                 }
+                #endif
                 ToolbarItem(placement: .confirmationAction) { Button(L("Fertig", "Done")) { dismiss() } }
-                if showsHistory {
-                    ToolbarItem(placement: .browserLeading) {
-                        if historyImport != nil {
-                            ProgressView().accessibilityLabel(L("Verlauf wird eingelesen", "Reading browsing history"))
-                        } else {
-                            Menu {
-                                Button(L("Verlauf aus Brave oder Chrome importieren …", "Import History from Brave or Chrome …"),
-                                       systemImage: "square.and.arrow.down") { explainsHistoryImport = true }
-                                    .disabled(!canChangeHistory)
-                                Button(L("Verlauf löschen …", "Clear History …"), systemImage: "trash", role: .destructive) {
-                                    historyRange = .hour
-                                    confirmsClearHistory = true
-                                }
-                                .disabled(!canChangeHistory || (library.history.isEmpty && session.profile.closedTabs.entries.isEmpty))
-                            } label: {
-                                Label(L("Verlauf verwalten", "Manage History"), systemImage: "ellipsis.circle")
-                            }
-                        }
-                    }
+                #if os(iOS)
+                ToolbarItem(placement: .browserLeading) {
+                    if showsHistory { historyActions } else { bookmarkActions }
                 }
-                if !showsHistory {
-                    // Chrome's "Lesezeichen importieren" and "exportieren": the HTML file every browser reads and writes.
-                    ToolbarItem(placement: .browserLeading) {
-                        Menu {
-                            Button(L("Neuer Ordner …", "New Folder …"), systemImage: "folder.badge.plus") {
-                                editingFolder = .init(path: nil, parent: folder, snapshot: library.bookmarkCollection)
-                            }
-                            Divider()
-                            Button(L("Lesezeichen aus Datei importieren …", "Import Bookmarks from File …"), systemImage: "square.and.arrow.down") {
-                                isHistoryFile = false
-                                imports = true
-                            }
-                            Button(L("Als HTML-Datei exportieren …", "Export as HTML file …"), systemImage: "square.and.arrow.up") {
-                                exportDocument = BookmarksDocument(text: BookmarkFile.html(library.bookmarks, folders: library.bookmarkCollection.folders))
-                                exports = true
-                            }
-                            .disabled(library.bookmarks.isEmpty && library.bookmarkCollection.folders.isEmpty)
-                        } label: {
-                            Label(L("Lesezeichen verwalten", "Manage Bookmarks"), systemImage: "ellipsis.circle")
-                        }
-                    }
-                }
+                #endif
             }
             .onAppear {
                 showsHistory = page == .history
                 imports = page == .importFile
             }
             .onDisappear { historyImport?.cancel() }
-            .onChange(of: canChangeHistory) { if !canChangeHistory { historyImport?.cancel() } }
+            .onChange(of: canChangeProfileLibrary) {
+                if !canChangeProfileLibrary {
+                    historyImport?.cancel()
+                    showsHistory = false
+                }
+            }
             .onChange(of: library.bookmarkCollection.folders) {
                 while !library.hasBookmarkFolder(folder) { folder.removeLast() }
             }
-            .fileImporter(isPresented: $imports, allowedContentTypes: [.html, .data]) { result in
+            .fileImporter(isPresented: $imports, allowedContentTypes: importSource.allowedTypes) { result in
+                let source = importSource
                 guard case .success(let file) = result else {
-                    if isHistoryFile, case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
-                        report = L("Die History-Datei ließ sich nicht öffnen.", "Could not open the History file.")
+                    if case .failure(let error) = result, (error as? CocoaError)?.code != .userCancelled {
+                        report = source.isHistory
+                            ? L("Die History-Datei ließ sich nicht öffnen.", "Could not open the History file.")
+                            : L("Die Lesezeichenquelle ließ sich nicht öffnen.", "Could not open the bookmark source.")
                     }
                     return
                 }
-                if isHistoryFile {
-                    importHistory(file)
-                    return
-                }
-                let access = file.startAccessingSecurityScopedResource()
-                defer { if access { file.stopAccessingSecurityScopedResource() } }
-                let found: BookmarkCollection?
-                if file.lastPathComponent == "Bookmarks" || file.pathExtension.lowercased() == "json" {
-                    found = BookmarkFile.chromiumFile(file)
+                if source.isHistory {
+                    importHistory(file, source: source)
                 } else {
-                    found = BookmarkFile.read(file).flatMap { String(data: $0, encoding: .utf8) }.map(BookmarkFile.parse)
+                    importBookmarks(file, source: source)
                 }
-                guard let found else {
-                    report = L("Die Lesezeichendatei ließ sich nicht lesen.", "The bookmark file could not be read.")
-                    return
-                }
-                let before = library.bookmarkCollection.folders.count
-                guard let added = library.importBookmarks(found.entries, folders: found.folders) else {
-                    report = L("Die Lesezeichen konnten nicht gespeichert werden.", "The bookmarks could not be saved.")
-                    return
-                }
-                let folders = library.bookmarkCollection.folders.count - before
-                report = L("\(added) Lesezeichen und \(folders) Ordner importiert.", "Imported \(added) bookmarks and \(folders) folders.")
             }
             .fileExporter(isPresented: $exports, document: exportDocument,
                           contentType: .html, defaultFilename: "PouBrowser-Lesezeichen.html") { _ in exportDocument = nil }
@@ -444,14 +570,19 @@ struct LibraryView: View {
                 BookmarkFolderEditView(library: library, selection: selection)
             }
             .confirmationDialog(L("Verlauf importieren", "Import History"), isPresented: $explainsHistoryImport, titleVisibility: .visible) {
+                Button(L("Browser-Profilordner wählen …", "Choose Browser Profile Folder …")) {
+                    guard canChangeProfileLibrary else { return }
+                    importSource = .historyFolder
+                    imports = true
+                }
                 Button(L("History-Datei wählen …", "Choose History File …")) {
-                    guard canChangeHistory else { return }
-                    isHistoryFile = true
+                    guard canChangeProfileLibrary else { return }
+                    importSource = .historyFile
                     imports = true
                 }
             } message: {
-                Text(L("Beende Brave oder Chrome und wähle die Datei „History“ des gewünschten Profils. PouBrowser liest Dateien bis 64 MiB ein und behält höchstens die 1.000 neuesten Seiten im Verlauf.",
-                       "Quit Brave or Chrome and choose the History file for the profile you want. PouBrowser accepts files up to 64 MiB and keeps up to the 1,000 most recent pages in history."))
+                Text(L("Beende Brave oder Chrome. Wähle den gewünschten Profilordner (etwa „Default“ oder „Profile 1“) oder seine Datei „History“. PouBrowser liest bis 64 MiB ein und behält bis zu 1.000 Seiten.",
+                       "Quit Brave or Chrome. Choose the profile folder (such as Default or Profile 1) or its History file. PouBrowser reads up to 64 MiB and keeps up to 1,000 pages."))
             }
             .sheet(isPresented: $confirmsClearHistory) { historyRemoval }
             .confirmationDialog(L("Ordner und Inhalt löschen?", "Delete Folder and Contents?"),
@@ -472,6 +603,9 @@ struct LibraryView: View {
                 Button("OK") {}
             }
         }
+        #if os(macOS)
+        .frame(minWidth: 450, minHeight: 420)
+        #endif
     }
 
     private var historyRemoval: some View {
@@ -489,12 +623,12 @@ struct LibraryView: View {
                 Button(L("Abbrechen", "Cancel"), role: .cancel) { confirmsClearHistory = false }
                 Button(L("Löschen", "Clear"), role: .destructive) {
                     confirmsClearHistory = false
-                    guard canChangeHistory else { return }
+                    guard canChangeProfileLibrary else { return }
                     if !session.profile.clearHistory(historyRange) {
                         report = L("Der Verlauf konnte nicht vollständig gelöscht werden.", "History could not be fully cleared.")
                     }
                 }
-                .disabled(!canChangeHistory)
+                .disabled(!canChangeProfileLibrary)
             }
         }
         .padding(24)
@@ -505,17 +639,102 @@ struct LibraryView: View {
         #endif
     }
 
-    private func importHistory(_ file: URL) {
-        guard historyImport == nil, canChangeHistory else { return }
+    private var libraryModePicker: some View {
+        Picker(L("Ansicht", "View"), selection: $showsHistory) {
+            Text(L("Lesezeichen", "Bookmarks")).tag(false)
+            Text(L("Verlauf", "History")).tag(true)
+        }
+        .pickerStyle(.segmented)
+        .fixedSize()
+    }
+
+    private var bookmarkActions: some View {
+        Menu {
+            Button(L("Neuer Ordner …", "New Folder …"), systemImage: "folder.badge.plus") {
+                editingFolder = .init(path: nil, parent: folder, snapshot: library.bookmarkCollection)
+            }
+            Divider()
+            Button(L("Lesezeichen aus Datei importieren …", "Import Bookmarks from File …"), systemImage: "square.and.arrow.down") {
+                importSource = .bookmarks
+                imports = true
+            }
+            Button(L("Aus Brave- oder Chrome-Profilordner importieren …", "Import from Brave or Chrome Profile Folder …"),
+                   systemImage: "folder") {
+                importSource = .bookmarkFolder
+                imports = true
+            }
+            .disabled(!canChangeProfileLibrary)
+            Button(L("Als HTML-Datei exportieren …", "Export as HTML file …"), systemImage: "square.and.arrow.up") {
+                exportDocument = BookmarksDocument(text: BookmarkFile.html(library.bookmarks, folders: library.bookmarkCollection.folders))
+                exports = true
+            }
+            .disabled(library.bookmarks.isEmpty && library.bookmarkCollection.folders.isEmpty)
+        } label: {
+            Label(L("Lesezeichen verwalten", "Manage Bookmarks"), systemImage: "ellipsis.circle")
+        }
+        .fixedSize()
+    }
+
+    private func importBookmarks(_ file: URL, source: ImportSource) {
+        guard source != .bookmarkFolder || canChangeProfileLibrary else { return }
+        let access = file.startAccessingSecurityScopedResource()
+        defer { if access { file.stopAccessingSecurityScopedResource() } }
+        let found: BookmarkCollection?
+        if source == .bookmarkFolder {
+            found = BookmarkFile.chromiumProfileFolder(file)
+        } else if file.lastPathComponent == "Bookmarks" || file.pathExtension.lowercased() == "json" {
+            found = BookmarkFile.chromiumFile(file)
+        } else {
+            found = BookmarkFile.read(file).flatMap { String(data: $0, encoding: .utf8) }.map(BookmarkFile.parse)
+        }
+        guard let found else {
+            report = source == .bookmarkFolder
+                ? L("Im gewählten Profilordner ließ sich die Datei „Bookmarks“ nicht lesen.", "Could not read the Bookmarks file in the selected profile folder.")
+                : L("Die Lesezeichendatei ließ sich nicht lesen.", "The bookmark file could not be read.")
+            return
+        }
+        let before = library.bookmarkCollection.folders.count
+        guard let added = library.importBookmarks(found.entries, folders: found.folders) else {
+            report = L("Die Lesezeichen konnten nicht gespeichert werden.", "The bookmarks could not be saved.")
+            return
+        }
+        let folders = library.bookmarkCollection.folders.count - before
+        report = L("\(added) Lesezeichen und \(folders) Ordner importiert.", "Imported \(added) bookmarks and \(folders) folders.")
+    }
+
+    @ViewBuilder private var historyActions: some View {
+        if historyImport != nil {
+            ProgressView().accessibilityLabel(L("Verlauf wird eingelesen", "Reading browsing history"))
+        } else {
+            Menu {
+                Button(L("Verlauf aus Brave oder Chrome importieren …", "Import History from Brave or Chrome …"),
+                       systemImage: "square.and.arrow.down") { explainsHistoryImport = true }
+                    .disabled(!canChangeProfileLibrary)
+                Button(L("Verlauf löschen …", "Clear History …"), systemImage: "trash", role: .destructive) {
+                    historyRange = .hour
+                    confirmsClearHistory = true
+                }
+                .disabled(!canChangeProfileLibrary || (library.history.isEmpty && session.profile.closedTabs.entries.isEmpty))
+            } label: {
+                Label(L("Verlauf verwalten", "Manage History"), systemImage: "ellipsis.circle")
+            }
+            .fixedSize()
+        }
+    }
+
+    private func importHistory(_ file: URL, source: ImportSource) {
+        guard historyImport == nil, canChangeProfileLibrary else { return }
         let deletionGeneration = library.historyDeletionGeneration
         let existing = Set(library.history.map { Library.key($0.url) })
         let excluded = session.blockedSites.union(session.forgetSites)
         let reader = Task.detached {
             let access = file.startAccessingSecurityScopedResource()
             defer { if access { file.stopAccessingSecurityScopedResource() } }
-            return try ChromiumHistory.read(file) { url in
+            func includes(_ url: URL) -> Bool {
                 !existing.contains(Library.key(url)) && Browser.site(url).map { !excluded.contains($0) } == true
             }
+            if source == .historyFolder { return try ChromiumHistory.read(profileFolder: file, including: includes) }
+            return try ChromiumHistory.read(file, including: includes)
         }
         historyImport = Task {
             defer { historyImport = nil }
@@ -523,7 +742,7 @@ struct LibraryView: View {
                 let entries = try await withTaskCancellationHandler {
                     try await reader.value
                 } onCancel: { reader.cancel() }
-                guard !Task.isCancelled, canChangeHistory, library.historyDeletionGeneration == deletionGeneration else { return }
+                guard !Task.isCancelled, canChangeProfileLibrary, library.historyDeletionGeneration == deletionGeneration else { return }
                 guard let count = library.importHistory(entries.filter { session.allowsRetainingAddress($0.url) }) else {
                     report = L("Der Verlauf konnte nicht gespeichert werden.", "The history could not be saved.")
                     return
@@ -531,7 +750,7 @@ struct LibraryView: View {
                 report = count == 0 ? L("Keine neuen Seiten im Verlauf.", "No new pages in history.")
                                     : L("\(count) Seiten zum Verlauf hinzugefügt.", "Added \(count) pages to history.")
             } catch {
-                guard !Task.isCancelled, canChangeHistory, library.historyDeletionGeneration == deletionGeneration else { return }
+                guard !Task.isCancelled, canChangeProfileLibrary, library.historyDeletionGeneration == deletionGeneration else { return }
                 report = L("Die History-Datei ließ sich nicht lesen. Wähle eine Datei aus einem beendeten Browser.",
                            "Could not read the History file. Choose a file from a browser that has been closed.")
             }
@@ -539,7 +758,14 @@ struct LibraryView: View {
     }
 
     private func remove(_ entry: Library.Entry) {
-        if showsHistory { library.removeHistory(entry) } else { library.removeBookmark(entry) }
+        if showsHistory {
+            guard canChangeProfileLibrary else { return }
+            if !library.removeHistory(entry) {
+                report = L("Der Eintrag konnte nicht vollständig gelöscht werden.", "The entry could not be fully removed.")
+            }
+        } else {
+            library.removeBookmark(entry)
+        }
     }
 }
 

@@ -1,15 +1,6 @@
 import SwiftUI
 
 #if os(macOS)
-struct BrowserWindowRoute: Codable, Hashable {
-    let profileID: UUID?
-    let windowID: UUID?
-
-    static func newWindow(in profileID: UUID?) -> Self {
-        Self(profileID: profileID, windowID: UUID())
-    }
-}
-
 struct AdditionalBrowserWindow: View {
     let route: BrowserWindowRoute
     @State private var session: Session?
@@ -20,8 +11,13 @@ struct AdditionalBrowserWindow: View {
                 ContentView(session: session)
                     .navigationTitle(session.windowName)
                     .onDisappear {
-                        session.closeWindow()
+                        session.save()
+                        session.flushLogNow()
                         self.session = nil
+                        // SwiftUI can still evaluate the disappearing browser hierarchy in this update.
+                        DispatchQueue.main.async {
+                            if !BrowserWindowLifecycle.isTerminating { session.closeWindow() }
+                        }
                     }
             } else {
                 ProgressView()
@@ -35,17 +31,82 @@ struct AdditionalBrowserWindow: View {
     }
 }
 
+struct RestoreBrowserWindows: ViewModifier {
+    let session: Session
+    @Environment(\.openWindow) private var openWindow
+    private static var restored = false
+
+    func body(content: Content) -> some View {
+        content.task {
+            guard !Self.restored else { return }
+            Self.restored = true
+            guard session.startupMode == .previous else { return }
+            let defaults = UserDefaults.standard
+            let profiles = NamedBrowserProfile.read(defaults.data(forKey: NamedBrowserProfile.storageKey) ?? Data())
+            for route in BrowserWindowRoute.saved(in: defaults, profiles: profiles) {
+                let profile = BrowserProfile.profile(route.profileID)
+                let tabKey = route.windowID.map { "tabs.window." + $0.uuidString } ?? "tabs"
+                guard profile.defaults.array(forKey: tabKey)?.isEmpty == false,
+                      !profile.openWindows.contains(where: { $0.windowID == route.windowID }) else { continue }
+                openWindow(id: "additional-browser", value: route)
+            }
+        }
+    }
+}
+
+final class BrowserWindowLifecycle: NSObject, NSApplicationDelegate {
+    static var isTerminating = false
+    private var confirmsTermination = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if confirmsTermination { return .terminateCancel }
+        guard BrowserProfile.hasActiveDownloads else {
+            Self.isTerminating = true
+            return .terminateNow
+        }
+        confirmsTermination = true
+        defer { confirmsTermination = false }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = L("Downloads laufen noch", "Downloads Are Still Running")
+        alert.informativeText = L("Beim Beenden werden laufende Downloads abgebrochen.",
+                                  "Quitting cancels downloads in progress.")
+        alert.addButton(withTitle: L("Weiterladen", "Keep Downloading"))
+        let quit = alert.addButton(withTitle: L("PouBrowser beenden", "Quit PouBrowser"))
+        quit.keyEquivalent = ""
+        guard alert.runModal() == .alertSecondButtonReturn else { return .terminateCancel }
+        Self.isTerminating = true
+        return .terminateNow
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Self.isTerminating = true
+        BrowserProfile.flushPendingSaves()
+    }
+}
+
 struct BrowserWindowAnchor: NSViewRepresentable {
     let session: Session
+    let handleTextKey: (NSEvent) -> Bool
 
-    func makeNSView(context: Context) -> NSView { Anchor(session: session) }
-    func updateNSView(_ view: NSView, context: Context) {}
+    func makeNSView(context: Context) -> NSView {
+        let anchor = Anchor(session: session)
+        anchor.handleTextKey = handleTextKey
+        return anchor
+    }
+
+    func updateNSView(_ view: NSView, context: Context) {
+        (view as? Anchor)?.handleTextKey = handleTextKey
+    }
 
     private final class Anchor: NSView {
         private static weak var keyBrowserSession: Session?
         private weak var session: Session?
         private var focusObserver: NSObjectProtocol?
+        private var closeObserver: NSObjectProtocol?
         private var shortcutMonitor: Any?
+        var handleTextKey: ((NSEvent) -> Bool)?
 
         init(session: Session) {
             self.session = session
@@ -57,16 +118,49 @@ struct BrowserWindowAnchor: NSViewRepresentable {
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }
+            if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
             if let shortcutMonitor { NSEvent.removeMonitor(shortcutMonitor) }
             focusObserver = nil
+            closeObserver = nil
             shortcutMonitor = nil
-            session?.nativeWindow = window
             guard let window else { return }
+            session?.nativeWindow = window
+            if let session, session.profile.id != nil || session.windowID != nil {
+                let route = BrowserWindowRoute(profileID: session.profile.id, windowID: session.windowID)
+                route.recordOpen(in: .standard)
+                closeObserver = NotificationCenter.default.addObserver(
+                    forName: NSWindow.willCloseNotification, object: window, queue: .main
+                ) { _ in
+                    MainActor.assumeIsolated {
+                        if !BrowserWindowLifecycle.isTerminating { route.recordClose(in: .standard) }
+                    }
+                }
+            }
             if window.isKeyWindow, let session { Self.focus(session) }
-            shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak session] event in
+            shortcutMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak session] event in
                 let handled = MainActor.assumeIsolated {
-                    guard let session, event.window === session.nativeWindow else { return false }
-                    return session.extensions.performShortcut(event, in: session)
+                    guard let session, let window = self?.window, event.window === window else { return false }
+                    if self?.handleTextKey?(event) == true { return true }
+                    if session.extensions.performShortcut(event, in: session) { return true }
+                    // Use the key window’s session. The menu target can still point at a closed window.
+                    guard !event.isARepeat, !event.modifierFlags.isDisjoint(with: [.command, .control]),
+                          window.isKeyWindow, NSApp.isActive, NSApp.modalWindow == nil, window.attachedSheet == nil,
+                          session.profile.focusedWindow === session, !session.isProfileHidden, session.glance == nil,
+                          let tab = session.current, !tab.isTemporaryPopup, let view = tab.webView, view.window === window,
+                          let responder = window.firstResponder as? NSView, responder === view || responder.isDescendant(of: view),
+                          let command = BrowserMenuShortcut.tabCommand(for: event.charactersIgnoringModifiers,
+                                                                       modifiers: event.modifierFlags, in: NSApp.mainMenu),
+                          UserDefaults.standard.dictionary(forKey: "NSUserKeyEquivalents")?.isEmpty != false
+                    else { return false }
+                    switch command {
+                    case .number(let number):
+                        let index = number == 9 ? session.tabs.count - 1 : number - 1
+                        guard session.tabs.indices.contains(index) else { return false }
+                        session.select(session.tabs[index])
+                    case .adjacent(let offset):
+                        session.selectAdjacentTab(by: offset)
+                    }
+                    return true
                 }
                 return handled ? nil : event
             }
@@ -87,6 +181,7 @@ struct BrowserWindowAnchor: NSViewRepresentable {
 
         deinit {
             if let focusObserver { NotificationCenter.default.removeObserver(focusObserver) }
+            if let closeObserver { NotificationCenter.default.removeObserver(closeObserver) }
             if let shortcutMonitor { NSEvent.removeMonitor(shortcutMonitor) }
         }
     }
@@ -220,7 +315,7 @@ extension Session {
 
     #if os(macOS)
     var windowName: String {
-        if let windowID, let index = profile.openWindows.firstIndex(where: { $0.windowID == windowID }) {
+        if let windowID, let index = windowNumber ?? profile.windowIndex(for: windowID) {
             return "\(profileName) · \(L("Fenster", "Window")) \(index + 1)"
         }
         return profileName

@@ -175,19 +175,27 @@ internal class PartialDownloadFile(val file: File, val representation: DownloadR
     }
 }
 
-/** A published MediaStore URI or a legacy DownloadManager ID. No request URLs or headers are saved. */
+/** A published MediaStore URI, a SAF tree document URI, or a legacy DownloadManager ID. No request URLs or headers are saved. */
 internal data class DownloadFile(val reference: String, val mime: String) {
     fun encode(): JSONObject = JSONObject().put("file", reference).put("mime", mime)
 
     companion object {
         private val mediaStore = Regex("content://media/[a-zA-Z0-9_-]+/downloads/([1-9][0-9]{0,18})")
+        private val safTreeDocument = Regex("content://[a-zA-Z0-9._-]+/tree/[^?#]+/document/[^?#]+")
         private val mimeType = Regex("[a-zA-Z0-9!#&^_.+\\-]{1,64}/[a-zA-Z0-9!#&^_.+\\-]{1,100}")
 
         fun decode(row: JSONObject): DownloadFile? {
             val reference = row.opt("file") as? String ?: return null
-            val id = if (reference.startsWith("legacy:")) reference.removePrefix("legacy:")
-                else mediaStore.matchEntire(reference)?.groupValues?.get(1) ?: return null
-            if (id.isEmpty() || id.any { it !in '0'..'9' } || (id.toLongOrNull() ?: 0) <= 0) return null
+            val validReference = when {
+                reference.startsWith("legacy:") -> {
+                    val id = reference.removePrefix("legacy:")
+                    id.isNotEmpty() && id.all { it in '0'..'9' } && (id.toLongOrNull() ?: 0) > 0
+                }
+                mediaStore.matches(reference) -> true
+                safTreeDocument.matches(reference) -> true
+                else -> false
+            }
+            if (!validReference) return null
             val mime = (row.opt("mime") as? String)?.takeIf(mimeType::matches) ?: "application/octet-stream"
             return DownloadFile(reference, mime)
         }

@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import WebKit
 
 enum PageFindDirection { case forward, backward }
@@ -49,19 +50,92 @@ extension Browser {
         #endif
     }
 
-    /// Saves the page with its pictures and styles as a .webarchive into Downloads (Mac), like Chrome's "Save Page As".
+    func savePageAsPDF() async {
+        guard session.current === self, !session.isProfileHidden, hasCommittedPage, !isLoading,
+              let webView else { return }
+        let revision = navigationRevision
+        let name = label.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        let fileName = DownloadReceipt.fileName(name.isEmpty ? "Page.pdf" : name + ".pdf")
+        #if os(macOS)
+        guard let window = webView.window, window.attachedSheet == nil else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.pdf]
+        panel.canCreateDirectories = true
+        panel.nameFieldStringValue = fileName
+        panel.directoryURL = URL.downloadsDirectory
+        if !isPrivate { try? session.downloads.withCurrentFolder { panel.directoryURL = $0 } }
+        guard await panel.beginSheetModal(for: window) == .OK, let target = panel.url else { return }
+        defer { target.stopAccessingSecurityScopedResource() }
+        func pageIsCurrent() -> Bool {
+            session.current === self && !session.isProfileHidden && navigationRevision == revision
+                && self.webView === webView && webView.window === window && !isLoading
+        }
+        do {
+            guard pageIsCurrent() else { return }
+            let folder = try DownloadTransfer.stagingFolder()
+            let staged = folder.appending(path: "Page.pdf", directoryHint: .notDirectory)
+            defer { DownloadTransfer.clean(staged) }
+            try await PagePDF.render(webView, title: name, to: staged)
+            guard pageIsCurrent() else { return }
+            try DownloadTransfer.savePageExport(Data(contentsOf: staged, options: .mappedIfSafe), to: target, isPrivate: isPrivate)
+            show(L("Seite als PDF gespeichert", "Page saved as PDF"), symbol: "checkmark.circle.fill")
+        } catch {
+            show(L("PDF konnte nicht gespeichert werden", "Could not save the PDF"), symbol: "exclamationmark.triangle.fill")
+        }
+        #else
+        do {
+            let folder = try DownloadTransfer.stagingFolder()
+            let staged = folder.appending(path: fileName, directoryHint: .notDirectory)
+            try await PagePDF.render(webView, title: name, to: staged)
+            guard session.current === self, !session.isProfileHidden, navigationRevision == revision,
+                  self.webView === webView else {
+                DownloadTransfer.clean(staged)
+                return
+            }
+            let data = try Data(contentsOf: staged, options: .mappedIfSafe)
+            DownloadTransfer.clean(staged)
+            try savePageArchive(data, fileName: fileName)
+        } catch {
+            show(L("PDF konnte nicht gespeichert werden", "Could not save the PDF"), symbol: "exclamationmark.triangle.fill")
+        }
+        #endif
+    }
+
+    /// Saves the page together with the resources captured by WebKit.
     func savePage() async {
+        guard let webView else { return }
+        let revision = navigationRevision
+        let name = label.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
+        let fileName = DownloadReceipt.fileName(name.isEmpty ? "Page.webarchive" : name + ".webarchive")
         let data: Data? = await withCheckedContinuation { done in
-            guard let webView else { return done.resume(returning: nil) }
             webView.createWebArchiveData { done.resume(returning: try? $0.get()) }
         }
+        guard self.webView === webView, navigationRevision == revision else { return }
         guard let data else {
             show(L("Seite ließ sich nicht sichern", "Could not save the page"), symbol: "exclamationmark.triangle.fill")
             return
         }
-        let name = label.replacingOccurrences(of: "/", with: "-").replacingOccurrences(of: ":", with: "-")
         do {
-            try savePageArchive(data, title: name)
+            #if os(macOS)
+            guard session.current === self, let window = webView.window, window.attachedSheet == nil else { return }
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.webArchive]
+            panel.canCreateDirectories = true
+            panel.nameFieldStringValue = fileName
+            panel.directoryURL = URL.downloadsDirectory
+            if !isPrivate {
+                try? session.downloads.withCurrentFolder { panel.directoryURL = $0 }
+            }
+            guard await panel.beginSheetModal(for: window) == .OK, let target = panel.url else { return }
+            defer { target.stopAccessingSecurityScopedResource() }
+            try DownloadTransfer.savePageExport(data, to: target, isPrivate: isPrivate)
+            show(L("Seite gespeichert", "Page saved"), symbol: "checkmark.circle.fill")
+            #else
+            try savePageArchive(data, fileName: fileName)
+            #endif
+        } catch DownloadTransfer.SaveError.quarantine {
+            show(L("Datei konnte nicht sicher markiert werden", "Could not quarantine the file"),
+                 symbol: "exclamationmark.shield")
         } catch {
             show(error.localizedDescription, symbol: "exclamationmark.triangle.fill")
         }
@@ -70,9 +144,43 @@ extension Browser {
     func find(_ direction: PageFindDirection? = nil) {
         #if os(macOS)
         guard let direction, !findText.isEmpty else { return findInPage() }
+        guard let webView, hasCommittedPage else { return }
         let configuration = WKFindConfiguration()
         configuration.backwards = direction == .backward
-        webView?.find(findText, configuration: configuration) { _ in }
+        configuration.wraps = true
+        let query = findText
+        let revision = navigationRevision
+        let request = UUID()
+        findRequest = request
+        webView.find(query, configuration: configuration) { [weak self, weak webView] result in
+            guard let self, let webView, self.webView === webView, self.findText == query,
+                  self.navigationRevision == revision, self.findRequest == request, self.showsFindBar else { return }
+            self.findMatch = result.matchFound
+            if !result.matchFound {
+                self.findMatchCount = 0
+                return
+            }
+            Task { @MainActor [weak self, weak webView] in
+                guard let self, let webView, self.webView === webView, self.findText == query,
+                      self.navigationRevision == revision, self.showsFindBar else { return }
+                let script = """
+                    const text = (document.body?.innerText || '').toLowerCase();
+                    const needle = query.toLowerCase();
+                    if (!needle) return 0;
+                    let count = 0, pos = 0;
+                    while ((pos = text.indexOf(needle, pos)) !== -1) {
+                        count += 1;
+                        pos += needle.length;
+                        if (count >= 999) break;
+                    }
+                    return count;
+                    """
+                if let count = try? await webView.callAsyncJavaScript(script, arguments: ["query": query], contentWorld: .defaultClient) as? Int,
+                   self.findText == query, self.navigationRevision == revision, self.showsFindBar {
+                    self.findMatchCount = count
+                }
+            }
+        }
         #else
         guard let finder = webView?.findInteraction else { return }
         switch direction {

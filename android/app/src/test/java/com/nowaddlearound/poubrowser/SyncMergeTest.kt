@@ -29,6 +29,22 @@ class SyncMergeTest {
         assertEquals(100, SharedTabFile.decode(SharedTabFile.encode(many)).size)
     }
 
+    @Test fun sharedTabSnapshotReturnsNullWithoutValidWebUrlsAndSanitizesOtherwise() {
+        assertNull(SharedTabFile.snapshot(emptyList()))
+        assertNull(SharedTabFile.snapshot(listOf("javascript:alert(1)", "file:///etc/passwd", "https://user@example.com/")))
+        val bytes = SharedTabFile.snapshot(listOf(
+            "https://example.com/a?secret=1#top",
+            "https://example.com/a",
+            "javascript:void(0)",
+            "http://example.org/b",
+        ))
+        assertTrue(bytes != null)
+        assertEquals(
+            listOf("https://example.com/a", "http://example.org/b"),
+            SharedTabFile.decode(String(bytes!!, Charsets.UTF_8)).map { it.toString() },
+        )
+    }
+
     private val passwords = """{"updated":1700000000000,"data":"c2VjcmV0","salt":"c2FsdA=="}"""
     private val originPasswords = """{"updated":1700000000100,"data":"b3JpZ2lu","salt":"c2FsdA=="}"""
     private val file = """{"format":1,"parts":{

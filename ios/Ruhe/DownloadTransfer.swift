@@ -2,6 +2,9 @@ import AVFoundation
 import Darwin
 import SwiftUI
 import WebKit
+#if os(macOS)
+import CoreServices
+#endif
 
 @MainActor @Observable
 final class DownloadItem: Identifiable {
@@ -21,6 +24,7 @@ final class DownloadItem: Identifiable {
     @ObservationIgnored fileprivate var downloadSites = Set<String>()
     fileprivate var representation: DownloadRepresentation?
     fileprivate var partial: DownloadPartial?
+    fileprivate var folderBookmark: Data?
 
     fileprivate init(id: UUID, name: String, date: Date = .now) {
         self.id = id
@@ -35,7 +39,7 @@ final class DownloadItem: Identifiable {
             (partial != nil || (representation != nil && progress > 0 && progress < 1))
     }
     var canResume: Bool { (state == .paused || state == .failed) && retryRequest != nil && partial != nil && retryStore != nil }
-    fileprivate var receipt: DownloadReceipt { DownloadReceipt(id: id, name: name, date: date) }
+    fileprivate var receipt: DownloadReceipt { DownloadReceipt(id: id, name: name, date: date, folderBookmark: folderBookmark) }
     func pause() -> Bool { canPause && transfer?.pause() == true }
 
     fileprivate func clearPartial() {
@@ -69,14 +73,19 @@ final class DownloadItem: Identifiable {
 final class DownloadList {
     private static let historyKey = "completedDownloads"
     private let defaults: UserDefaults?
+    var isPrivate: Bool { defaults == nil }
     let folder: URL
+    private static let folderBookmarkKey = "downloadFolderBookmark"
+    private(set) var preferredFolderBookmark: Data?
     private(set) var items: [DownloadItem]
 
     init(folder: URL, defaults: UserDefaults? = nil) {
         self.folder = folder
         self.defaults = defaults
+        preferredFolderBookmark = defaults?.data(forKey: Self.folderBookmarkKey)
         items = DownloadReceipt.read(defaults?.data(forKey: Self.historyKey)).map { receipt in
             let item = DownloadItem(id: receipt.id, name: receipt.name, date: receipt.date)
+            item.folderBookmark = receipt.folderBookmark
             item.state = .done
             return item
         }
@@ -85,6 +94,7 @@ final class DownloadList {
     func start(_ download: WKDownload, id: UUID, audioOnly: Bool, store: WKWebsiteDataStore?, allows: @escaping (URL?) -> Bool,
                finished: @escaping (URL?, String, String) -> Void) {
         let item = DownloadItem(id: id, name: DownloadReceipt.fileName(download.originalRequest?.url?.lastPathComponent ?? ""))
+        item.folderBookmark = preferredFolderBookmark
         if !audioOnly {
             item.retryRequest = DownloadRetryRequest(download.originalRequest)
             item.retryStore = store
@@ -175,9 +185,61 @@ final class DownloadList {
         download.delegate = transfer
     }
 
-    func file(for item: DownloadItem) -> URL? {
+    func withFile<T>(for item: DownloadItem, _ action: (URL) -> T) -> T? {
         guard item.state == .done, items.contains(where: { $0 === item }) else { return nil }
-        return item.receipt.availableFile(in: folder)
+        return try? withFolder(item.folderBookmark) { folder in
+            item.receipt.availableFile(in: folder).map(action)
+        }
+    }
+
+    func save(_ file: URL, for item: DownloadItem) throws -> URL {
+        try withFolder(item.folderBookmark) { folder in
+            try DownloadTransfer.save(file, in: folder, id: item.id, isPrivate: isPrivate)
+        }
+    }
+
+    func withCurrentFolder<T>(_ action: (URL) throws -> T) throws -> T {
+        try withFolder(preferredFolderBookmark, action)
+    }
+
+    func chooseFolder(_ picked: URL) throws {
+        guard let defaults, picked.isFileURL, picked.startAccessingSecurityScopedResource() else {
+            throw CocoaError(.fileReadNoPermission)
+        }
+        defer { picked.stopAccessingSecurityScopedResource() }
+        guard try picked.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true else {
+            throw CocoaError(.fileReadUnsupportedScheme)
+        }
+        #if os(macOS)
+        let bookmark = try picked.bookmarkData(options: [.withSecurityScope])
+        #else
+        let bookmark = try picked.bookmarkData(options: [.minimalBookmark])
+        #endif
+        defaults.set(bookmark, forKey: Self.folderBookmarkKey)
+        preferredFolderBookmark = bookmark
+    }
+
+    func resetFolder() {
+        defaults?.removeObject(forKey: Self.folderBookmarkKey)
+        preferredFolderBookmark = nil
+    }
+
+    private func withFolder<T>(_ bookmark: Data?, _ action: (URL) throws -> T) throws -> T {
+        if let bookmark {
+            var stale = false
+            #if os(macOS)
+            let picked = try URL(resolvingBookmarkData: bookmark, options: [.withSecurityScope, .withoutUI],
+                                 bookmarkDataIsStale: &stale)
+            #else
+            let picked = try URL(resolvingBookmarkData: bookmark, options: [], bookmarkDataIsStale: &stale)
+            #endif
+            guard picked.isFileURL, picked.startAccessingSecurityScopedResource() else {
+                throw CocoaError(.fileReadNoPermission)
+            }
+            defer { picked.stopAccessingSecurityScopedResource() }
+            return try action(picked)
+        }
+        return try action(folder)
     }
 
     func remove(_ ids: Set<UUID>) {
@@ -431,7 +493,7 @@ final class DownloadTransfer: NSObject, WKDownloadDelegate {
     private func publish(_ file: URL) {
         guard let item, item.isActive, let list else { return }
         do {
-            let saved = try Self.save(file, in: list.folder, id: item.id)
+            let saved = try list.save(file, for: item)
             finish(.done, file: saved, message: L("Download gespeichert", "Download saved"), symbol: "checkmark.circle.fill")
         } catch SaveError.quarantine {
             finish(.unverified, message: L("Quarantäne konnte nicht bestätigt werden", "Quarantine could not be verified"),
@@ -474,20 +536,72 @@ final class DownloadTransfer: NSObject, WKDownloadDelegate {
 
     enum SaveError: Error { case quarantine }
 
-    static func save(_ file: URL, in folder: URL, id: UUID? = nil) throws -> URL {
+    static func save(_ file: URL, in folder: URL, id: UUID? = nil, isPrivate: Bool = false) throws -> URL {
         try DownloadReceipt.publish(file, as: file.lastPathComponent, in: folder) { ready in
             if let id { try DownloadReceipt.identify(ready, as: id) }
-        #if os(macOS)
-            // Keep WebKit's existing marker or set it on the destination volume before making the file visible.
-            let mark = "0081;\(String(Int(Date.now.timeIntervalSince1970), radix: 16));PouBrowser;"
-            let path = ready.path(percentEncoded: false)
-            let result = setxattr(path, "com.apple.quarantine", mark, mark.utf8.count, 0, XATTR_CREATE | XATTR_NOFOLLOW)
-            guard result == 0 || (errno == EEXIST && isQuarantined(ready)) else { throw SaveError.quarantine }
-        #endif
+            #if os(macOS)
+            try quarantine(ready, isPrivate: isPrivate)
+            #endif
         }
     }
 
     #if os(macOS)
+    static func savePageExport(_ data: Data, to target: URL, isPrivate: Bool = false) throws {
+        let path = target.path(percentEncoded: false)
+        var metadata = stat()
+        let replacesFile = lstat(path, &metadata) == 0
+        guard replacesFile ? metadata.st_mode & S_IFMT == S_IFREG : errno == ENOENT else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+
+        let manager = FileManager.default
+        let staging = try manager.url(for: .itemReplacementDirectory, in: .userDomainMask,
+                                      appropriateFor: target.deletingLastPathComponent(), create: true)
+        defer { try? manager.removeItem(at: staging) }
+        let ready = staging.appending(path: target.lastPathComponent, directoryHint: .notDirectory)
+        try data.write(to: ready)
+        try manager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: ready.path(percentEncoded: false))
+        try quarantine(ready, isPrivate: isPrivate)
+
+        let source = ready.path(percentEncoded: false)
+        let result: Int32
+        if replacesFile {
+            var current = stat()
+            guard lstat(path, &current) == 0, current.st_dev == metadata.st_dev,
+                  current.st_ino == metadata.st_ino, current.st_mode == metadata.st_mode else {
+                throw CocoaError(.fileWriteFileExists)
+            }
+            result = rename(source, path)
+        } else {
+            result = renamex_np(source, path, UInt32(RENAME_EXCL))
+        }
+        guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+
+    private static func quarantine(_ file: URL, isPrivate: Bool = false) throws {
+        let mark = "0081;\(String(Int(Date.now.timeIntervalSince1970), radix: 16));PouBrowser;"
+        let path = file.path(percentEncoded: false)
+        if isPrivate {
+            // Overwrite with a UUID-less marker so Gatekeeper stays active without a QuarantineEventsV2 URL entry.
+            let result = setxattr(path, "com.apple.quarantine", mark, mark.utf8.count, 0, XATTR_NOFOLLOW)
+            guard result == 0 else { throw SaveError.quarantine }
+            return
+        }
+        // Keep the system's marker, including its sandbox flags.
+        if isQuarantined(file) { return }
+        var target = file
+        var values = URLResourceValues()
+        values.quarantineProperties = [
+            kLSQuarantineTypeKey as String: kLSQuarantineTypeWebDownload,
+            kLSQuarantineAgentNameKey as String: "PouBrowser",
+            kLSQuarantineTimeStampKey as String: Date.now
+        ]
+        if (try? target.setResourceValues(values)) != nil, isQuarantined(file) { return }
+
+        let result = setxattr(path, "com.apple.quarantine", mark, mark.utf8.count, 0, XATTR_CREATE | XATTR_NOFOLLOW)
+        guard result == 0 || (errno == EEXIST && isQuarantined(file)) else { throw SaveError.quarantine }
+    }
+
     static func isQuarantined(_ file: URL) -> Bool {
         getxattr(file.path(percentEncoded: false), "com.apple.quarantine", nil, 0, 0, XATTR_NOFOLLOW) > 0
     }

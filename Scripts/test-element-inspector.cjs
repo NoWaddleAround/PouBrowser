@@ -219,23 +219,28 @@ assert.equal(inspector.select(departedResult.rows[0].id), null);
 events.get('contextmenu')(event(shadowButton));
 inspector.context(-1, -1, true);
 
-const macEvents = new Map(), macMenus = [];
-const mac = vm.createContext({ ...world, addEventListener: (name, listener) => macEvents.set(name, listener),
+const macEvents = new Map(), macCapture = new Map(), macMenus = [];
+const mac = vm.createContext({ ...world,
+    addEventListener: (name, listener, capture) => { macEvents.set(name, listener); macCapture.set(name, Boolean(capture)); },
     webkit: { messageHandlers: { inspectTarget: { postMessage() {} }, clipboardOriginal: { postMessage() {} },
         browserContextMenu: { postMessage: value => macMenus.push(JSON.parse(value)) } } } });
 mac.window = mac;
 mac.top = mac;
 vm.runInContext(script, mac);
+assert.equal(macCapture.get('contextmenu'), false);
 const link = Object.assign(new Element('a'), { href: 'https://example.test/target' });
 const image = Object.assign(new Element('img'), { currentSrc: 'https://example.test/image.png' });
 const macClick = extra => ({ ...event(shadowButton), cancelable: true, clientX: 16, clientY: 28,
     composedPath: () => [shadowButton, image, link], ...extra });
 const syntheticMenu = macClick({ isTrusted: false });
 const systemMenu = macClick({ shiftKey: true });
+const siteMenu = macClick({ defaultPrevented: true });
 macEvents.get('contextmenu')(syntheticMenu);
 macEvents.get('contextmenu')(systemMenu);
+macEvents.get('contextmenu')(siteMenu);
 assert.equal(syntheticMenu.prevented, undefined);
 assert.equal(systemMenu.prevented, undefined);
+assert.equal(siteMenu.prevented, undefined);
 assert.equal(macMenus.length, 0);
 const firstMenu = macClick();
 macEvents.get('contextmenu')(firstMenu);

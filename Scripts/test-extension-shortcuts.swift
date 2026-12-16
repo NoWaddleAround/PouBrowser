@@ -27,6 +27,40 @@ struct TestExtensionShortcuts {
         let shiftedDigit = ExtensionShortcut(key: "7", modifiers: [.command, .shift])!
         assert(shiftedDigit.isReserved(in: menu, shiftedCharacter: "+"))
 
+        let tabs = NSMenu()
+        let tabMenu = NSMenuItem(title: "Tab", action: nil, keyEquivalent: "")
+        tabMenu.submenu = tabs
+        menu.addItem(tabMenu)
+        let first = tabs.addItem(withTitle: "Tab 1", action: nil, keyEquivalent: "1")
+        let last = tabs.addItem(withTitle: L("Letzter Tab", "Last Tab"), action: nil, keyEquivalent: "9")
+        assert(BrowserMenuShortcut.tabCommand(for: "1", in: menu) == .number(1))
+        assert(BrowserMenuShortcut.tabCommand(for: "9", in: menu) == .number(9))
+        assert(BrowserMenuShortcut.tabCommand(for: "0", in: menu) == nil)
+        assert(BrowserMenuShortcut.tabCommand(for: "2", in: menu) == nil)
+        first.isEnabled = false
+        assert(BrowserMenuShortcut.tabCommand(for: "1", in: menu) == nil)
+        first.isEnabled = true
+        first.keyEquivalentModifierMask = [.command, .shift]
+        assert(BrowserMenuShortcut.tabCommand(for: "1", in: menu) == nil)
+        last.keyEquivalent = "8"
+        assert(BrowserMenuShortcut.tabCommand(for: "9", in: menu) == nil)
+        assert(BrowserMenuShortcut.tabCommand(for: "8", in: menu) == nil)
+
+        for (key, flags, offset) in [("\u{f702}", NSEvent.ModifierFlags([.command, .option]), -1),
+                                     ("\u{f703}", [.command, .option], 1),
+                                     ("\t", [.control], 1), ("\t", [.control, .shift], -1)] {
+            let item = tabs.addItem(withTitle: "Switch", action: nil, keyEquivalent: key)
+            item.keyEquivalentModifierMask = flags
+            assert(BrowserMenuShortcut.tabCommand(for: key, modifiers: flags, in: menu) == .adjacent(offset))
+            if flags == [.control, .shift] {
+                assert(BrowserMenuShortcut.tabCommand(for: "\u{19}", modifiers: flags, in: menu) == .adjacent(offset))
+            }
+            assert(BrowserMenuShortcut.tabCommand(for: key, modifiers: [], in: menu) == nil)
+            item.isHidden = true
+            assert(BrowserMenuShortcut.tabCommand(for: key, modifiers: flags, in: menu) == nil)
+        }
+        assert(BrowserMenuShortcut.tabCommand(for: "1", modifiers: [.command, .shift], in: menu) == nil)
+
         assert(BrowserMenuShortcut.openLocation.binding.key.character == "l")
         assert(ExtensionShortcut(key: "l", modifiers: .command)!.isReservedForMobile)
         assert(ExtensionShortcut(key: "j", modifiers: [.command, .shift])!.isReservedForMobile)

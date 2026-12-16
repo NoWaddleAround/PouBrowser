@@ -92,6 +92,7 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
     private val edit = context.icon(R.drawable.ic_code, L("Element bearbeiten", "Edit element")) { editElement() }
     private val domMode = Spinner(context).apply {
         contentDescription = L("Suchmodus", "Search mode")
+        minimumHeight = context.dp(48)
         adapter = ArrayAdapter(context, android.R.layout.simple_spinner_item, ElementInspector.SearchMode.entries.map { it.title })
             .apply { setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
     }
@@ -103,6 +104,8 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
     private var networkFilter = DevNetworkLog.Filter.ALL
     private val networkFilterButton = Button(context).apply {
         isAllCaps = false
+        minHeight = context.dp(48)
+        minimumHeight = context.dp(48)
         visibility = GONE
         setOnClickListener {
             val tab = session.current
@@ -122,9 +125,17 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
         }
     }
     private val consoleOptions = LinearLayout(context)
-    private val logLevels = Button(context).apply { isAllCaps = false }
+    private val logLevels = Button(context).apply {
+        isAllCaps = false
+        minHeight = context.dp(48)
+        minimumHeight = context.dp(48)
+    }
     private var logLevelDialog: AlertDialog? = null
-    private val preserveLog = Switch(context).apply { text = L("Protokoll behalten", "Preserve log") }
+    private val preserveLog = Switch(context).apply {
+        text = L("Protokoll behalten", "Preserve log")
+        minHeight = context.dp(48)
+        minimumHeight = context.dp(48)
+    }
     private val list = ListView(context)
     private var source = makeSource()
     private val input = LinearLayout(context)
@@ -171,7 +182,10 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
                     )) {
                         val button = context.label(title, 14f, bold = true).center().apply {
                             setPadding(context.dp(12), 0, context.dp(12), 0)
-                            minHeight = context.dp(44)
+                            minWidth = context.dp(48)
+                            minimumWidth = context.dp(48)
+                            minHeight = context.dp(48)
+                            minimumHeight = context.dp(48)
                             setOnClickListener { show(value) }
                         }
                         paneButtons += button
@@ -180,7 +194,7 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
                 })
             }, LayoutParams(0, -2, 1f))
             addView(context.icon(R.drawable.ic_close, L("Entwicklertools schließen", "Close developer tools")) { close() },
-                LayoutParams(context.dp(44), context.dp(44)))
+                LayoutParams(context.dp(48), context.dp(48)))
         })
         filter = EditText(context).apply {
             background = context.rounded(context.getColor(R.color.field), 10)
@@ -192,6 +206,8 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
             imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             setSingleLine(true)
+            minHeight = context.dp(48)
+            minimumHeight = context.dp(48)
             setPadding(context.dp(10), 0, context.dp(10), 0)
             setOnEditorActionListener { _, _, _ ->
                 if (pane == Pane.SOURCE) source.findNext(true)
@@ -208,13 +224,13 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
         addView(LinearLayout(context).apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(context.dp(8), 0, context.dp(4), context.dp(2))
-            addView(filter, LayoutParams(0, context.dp(36), 1f))
-            addView(networkFilterButton, LayoutParams(-2, context.dp(44)))
+            addView(filter, LayoutParams(0, context.dp(48), 1f))
+            addView(networkFilterButton, LayoutParams(-2, context.dp(48)))
             addView(context.icon(R.drawable.ic_inspect, L("Element untersuchen", "Inspect element")) {
                 inspect()
-            }, LayoutParams(context.dp(44), context.dp(44)))
-            addView(edit, LayoutParams(context.dp(44), context.dp(44)))
-            addView(action, LayoutParams(context.dp(44), context.dp(44)))
+            }, LayoutParams(context.dp(48), context.dp(48)))
+            addView(edit, LayoutParams(context.dp(48), context.dp(48)))
+            addView(action, LayoutParams(context.dp(48), context.dp(48)))
         })
         domQuery = EditText(context).apply {
             background = context.rounded(context.getColor(R.color.field), 10)
@@ -223,6 +239,8 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
             setHintTextColor(context.getColor(R.color.muted))
             setTextColor(context.getColor(R.color.ink))
             setSingleLine(true)
+            minHeight = context.dp(48)
+            minimumHeight = context.dp(48)
             setPadding(context.dp(10), 0, context.dp(10), 0)
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             imeOptions = EditorInfo.IME_ACTION_SEARCH or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
@@ -232,10 +250,10 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
         domSearchRow.apply {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(context.dp(4), 0, context.dp(4), context.dp(2))
-            addView(domMode, LayoutParams(-2, context.dp(44)))
-            addView(domQuery, LayoutParams(0, context.dp(38), 1f))
-            addView(domSearch, LayoutParams(context.dp(44), context.dp(44)))
-            addView(domClear, LayoutParams(context.dp(44), context.dp(44)))
+            addView(domMode, LayoutParams(-2, context.dp(48)))
+            addView(domQuery, LayoutParams(0, context.dp(48), 1f))
+            addView(domSearch, LayoutParams(context.dp(48), context.dp(48)))
+            addView(domClear, LayoutParams(context.dp(48), context.dp(48)))
         }
         addView(domSearchRow)
         consoleOptions.apply {
@@ -243,7 +261,7 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
             setPadding(context.dp(8), 0, context.dp(8), 0)
             logLevels.setOnClickListener { showLogLevels() }
             addView(logLevels, LayoutParams(0, -2, 1f))
-            addView(preserveLog, LayoutParams(-2, context.dp(44)))
+            addView(preserveLog, LayoutParams(-2, context.dp(48)))
         }
         preserveLog.setOnClickListener {
             val tab = session.current
@@ -304,6 +322,8 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
             imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             setSingleLine(true)
+            minHeight = context.dp(48)
+            minimumHeight = context.dp(48)
             setOnEditorActionListener { _, _, _ ->
                 val typed = text.toString()
                 if (typed.isNotBlank()) {
@@ -318,7 +338,7 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
             gravity = Gravity.CENTER_VERTICAL
             setPadding(context.dp(10), 0, context.dp(8), 0)
             addView(context.label("›", 16f, R.color.accent, bold = true))
-            addView(code, LayoutParams(0, context.dp(42), 1f).apply { marginStart = context.dp(6) })
+            addView(code, LayoutParams(0, context.dp(48), 1f).apply { marginStart = context.dp(6) })
         }
         addView(input, LayoutParams(-1, -2))
         show(Pane.CONSOLE)
@@ -804,6 +824,8 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             isSaveEnabled = false
             typeface = Typeface.MONOSPACE
+            minHeight = context.dp(48)
+            minimumHeight = context.dp(48)
             if (multiline) minLines = 4 else setSingleLine()
             setText(initial)
         }
@@ -900,10 +922,14 @@ internal class DevToolsPanel(context: Context, private val session: BrowserSessi
     private fun editFields(inspector: ElementInspector, snapshot: ElementSnapshot, title: String, kind: String, html: String? = null) {
         val name = EditText(context).apply {
             hint = L("Name", "Name")
+            minHeight = context.dp(48)
+            minimumHeight = context.dp(48)
             setSingleLine()
         }
         val value = EditText(context).apply {
             hint = L("Wert", "Value")
+            minHeight = context.dp(48)
+            minimumHeight = context.dp(48)
             importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             imeOptions = EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
             if (html != null) setText(html)

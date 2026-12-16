@@ -1,6 +1,42 @@
 import Foundation
 
 enum BrowserLink {
+    static let trackingParameters: Set<String> = [
+        "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+        "fbclid", "gclid", "dclid", "gbraid", "wbraid", "msclkid",
+        "twclid", "ttclid", "yclid", "mc_eid", "igshid", "_hsenc", "_hsmi", "mkt_tok",
+    ]
+
+    private static let protectedQueryKeys: Set<String> = [
+        "code", "state", "token", "access_token", "id_token", "sig", "signature", "x-amz-signature", "x-goog-signature",
+    ]
+
+    static func isSignInPath(_ path: String) -> Bool {
+        let lowerPath = path.lowercased()
+        return ["oauth", "callback", "login", "signin", "authorize", "sso"].contains(where: lowerPath.contains)
+    }
+
+    static func cleanPageLink(_ url: URL?) -> String? {
+        guard let url = webURL(url) else { return nil }
+        let original = url.absoluteString
+        guard var parts = URLComponents(url: url, resolvingAgainstBaseURL: true),
+              let query = parts.percentEncodedQuery, !isSignInPath(parts.path) else { return original }
+
+        // Keep the original encoding and order of each surviving query component.
+        let fields = query.split(separator: "&", omittingEmptySubsequences: false)
+        var kept: [Substring] = []
+        for field in fields {
+            let encodedKey = field.prefix { $0 != "=" }
+            guard let key = encodedKey.removingPercentEncoding?.lowercased(), !protectedQueryKeys.contains(key) else {
+                return original
+            }
+            if !trackingParameters.contains(key) { kept.append(field) }
+        }
+        guard kept.count != fields.count else { return original }
+        parts.percentEncodedQuery = kept.isEmpty ? nil : kept.joined(separator: "&")
+        return parts.string ?? original
+    }
+
     enum ClickDestination { case current, foregroundTab, backgroundTab, preview }
 
     static func clickDestination(command: Bool, shift: Bool, middle: Bool, option: Bool) -> ClickDestination {

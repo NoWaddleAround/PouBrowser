@@ -45,6 +45,8 @@ final class Blocker {
     @ObservationIgnored private let paused = NSHashTable<WKUserContentController>.weakObjects()
     @ObservationIgnored private let cookieProtected = NSHashTable<WKUserContentController>.weakObjects()
     @ObservationIgnored private var thirdPartyCookieRule: WKContentRuleList?
+    @ObservationIgnored private let scriptProtected = NSHashTable<WKUserContentController>.weakObjects()
+    @ObservationIgnored private var thirdPartyScriptRule: WKContentRuleList?
     private(set) var status = L("Werbeblocker startet …", "Ad blocker starting …")
     private(set) var isUpdating = false
     /// Opens once the already-compiled lists from the store are attached, so cold-restored tabs do not load unfiltered.
@@ -133,29 +135,38 @@ final class Blocker {
         }
     }
 
+    func setThirdPartyScriptProtection(on controller: WKUserContentController, enabled: Bool) {
+        guard enabled != scriptProtected.contains(controller) else { return }
+        if enabled {
+            scriptProtected.add(controller)
+            thirdPartyScriptRule.map(controller.add)
+        } else {
+            scriptProtected.remove(controller)
+            thirdPartyScriptRule.map(controller.remove)
+        }
+    }
+
     func start() async {
         guard !starting, !isReady else { return }
         starting = true
         let cookieRule = """
             [{"trigger":{"url-filter":"^https?://","load-type":["third-party"]},"action":{"type":"block-cookies"}}]
             """
-        thirdPartyCookieRule = try? await store.contentRuleList(forIdentifier: "third-party-cookies-v1")
-        if thirdPartyCookieRule == nil {
-            thirdPartyCookieRule = try? await store.compileContentRuleList(forIdentifier: "third-party-cookies-v1",
-                                                                         encodedContentRuleList: cookieRule)
-        }
-        if let thirdPartyCookieRule {
-            cookieProtected.allObjects.forEach { $0.add(thirdPartyCookieRule) }
-        } else {
-            report("FILTER: Drittanbieter-Cookie-Regel konnte nicht geladen werden")
-        }
         if let data = try? Data(contentsOf: InstalledFilters.manifest),
            let saved = try? JSONDecoder().decode(InstalledFilters.self, from: data) {
             installed = saved
         }
-
         let folder = installed.engineFolder
-        async let engine = Task.detached(priority: .utility) { try? PageRules.open(folder) }.value
+        async let engine = Task.detached(priority: .userInitiated) { try? PageRules.open(folder) }.value
+        async let cookieLookup: WKContentRuleList? = { @MainActor [store] in
+            if let existing = try? await store.contentRuleList(forIdentifier: "third-party-cookies-v1") { return existing }
+            return try? await store.compileContentRuleList(forIdentifier: "third-party-cookies-v1", encodedContentRuleList: cookieRule)
+        }()
+        async let scriptLookup: WKContentRuleList? = { @MainActor [store] in
+            let scriptRuleID = "third-party-scripts-v1"
+            if let existing = try? await store.contentRuleList(forIdentifier: scriptRuleID) { return existing }
+            return try? await store.compileContentRuleList(forIdentifier: scriptRuleID, encodedContentRuleList: TrackingProtection.thirdPartyScriptRule)
+        }()
         await withTaskGroup(of: (String, WKContentRuleList?).self) { group in
             for list in Self.lists {
                 let identifier = installed.lists[list.name].map { InstalledFilters.identifier(list.name, $0.slot) } ?? list.name
@@ -166,6 +177,18 @@ final class Blocker {
             for await (name, object) in group {
                 if let object { replace(name, with: object) }
             }
+        }
+        thirdPartyCookieRule = await cookieLookup
+        if let thirdPartyCookieRule {
+            cookieProtected.allObjects.forEach { $0.add(thirdPartyCookieRule) }
+        } else {
+            report("FILTER: Drittanbieter-Cookie-Regel konnte nicht geladen werden")
+        }
+        thirdPartyScriptRule = await scriptLookup
+        if let thirdPartyScriptRule {
+            scriptProtected.allObjects.forEach { $0.add(thirdPartyScriptRule) }
+        } else {
+            report("FILTER: Drittanbieter-Skriptregel konnte nicht geladen werden")
         }
         await applyBlockedSites()
         pageRules.engine = await engine
@@ -197,6 +220,12 @@ final class Blocker {
     private struct Prepared {
         let list: InstalledFilters.List
         let object: WKContentRuleList
+    }
+
+    // Flat on purpose: with `(String, Result<Prepared?, Error>)` the optimised build ended the group's loop
+    // after the first results, and a fresh installation stayed without any filter list.
+    private enum Outcome {
+        case changed(String, Prepared), current(String), failed(String, Error)
     }
 
     /// A maximum of two lists can own converter output while WebKit compiles it.
@@ -243,20 +272,20 @@ final class Blocker {
         for list in due { defaults.removeObject(forKey: "updated." + list.name) }
         var changed = [String: Prepared]()
         var failed = [String]()
-        await withTaskGroup(of: (String, Result<Prepared?, Error>).self) { group in
+        await withTaskGroup(of: Outcome.self) { group in
             var pending = due.makeIterator()
             func enqueue(_ list: FilterList) {
                 group.addTask { @MainActor in
-                    do { return (list.name, .success(try await self.prepare(list))) }
-                    catch { return (list.name, .failure(error)) }
+                    do { return try await self.prepare(list).map { .changed(list.name, $0) } ?? .current(list.name) }
+                    catch { return .failed(list.name, error) }
                 }
             }
             for _ in 0..<2 { if let list = pending.next() { enqueue(list) } }
-            while let (name, result) = await group.next() {
-                switch result {
-                case .success(.some(let part)): changed[name] = part
-                case .success(nil): defaults.set(now, forKey: "updated." + name)
-                case .failure(let error):
+            while let outcome = await group.next() {
+                switch outcome {
+                case .changed(let name, let part): changed[name] = part
+                case .current(let name): defaults.set(now, forKey: "updated." + name)
+                case .failed(let name, let error):
                     failed.append(name)
                     report("FILTER \(name): \(error.localizedDescription)")
                 }

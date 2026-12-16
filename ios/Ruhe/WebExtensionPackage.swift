@@ -4,10 +4,12 @@ import WebKit
 enum WebExtensionPackage {
     enum ValidationError: LocalizedError {
         case unsupportedFile, unsafeEntry, tooLarge, tooManyEntries, missingManifest, invalidArchive, unsupportedManifest, manifestChanged
+        case invalidCRX, signerChanged, storeIdentityMismatch, storeProofMissing
 
         var errorDescription: String? {
             switch self {
-            case .unsupportedFile: L("Wähle einen Erweiterungsordner oder eine ZIP-Datei.", "Choose an extension folder or a ZIP file.")
+            case .unsupportedFile:
+                L("Wähle einen Erweiterungsordner, eine ZIP- oder eine CRX3-Datei.", "Choose an extension folder, ZIP or CRX3 file.")
             case .unsafeEntry: L("Das Paket enthält einen Dateilink oder einen unzulässigen Dateityp.", "The package contains a file link or an unsupported file type.")
             case .tooLarge: L("Das Paket überschreitet die Grenze von 128 MiB oder das Manifest die Grenze von 2 MiB.", "The package exceeds 128 MiB or its manifest exceeds 2 MiB.")
             case .tooManyEntries: L("Das Paket enthält zu viele Dateien oder Ordnerebenen.", "The package contains too many files or folder levels.")
@@ -16,6 +18,13 @@ enum WebExtensionPackage {
                                     "The ZIP file is damaged or uses an unsupported format.")
             case .unsupportedManifest: L("PouBrowser unterstützt Manifest-Version 2 und 3.", "PouBrowser supports manifest versions 2 and 3.")
             case .manifestChanged: L("Das Manifest hat sich seit der Freigabe geändert.", "The manifest changed after approval.")
+            case .invalidCRX: L("Die CRX3-Datei oder ihre Signatur ist ungültig.", "The CRX3 file or its signature is invalid.")
+            case .signerChanged: L("Das Update braucht denselben Signaturschlüssel wie die installierte Erweiterung.",
+                                   "The update needs the same signing key as the installed extension.")
+            case .storeIdentityMismatch: L("Das Paket gehört zu einem anderen Chrome-Web-Store-Eintrag.",
+                                           "The package belongs to a different Chrome Web Store listing.")
+            case .storeProofMissing: L("Dem Paket fehlt die Signatur des Chrome Web Store.",
+                                       "The package is missing the Chrome Web Store signature.")
             }
         }
     }
@@ -55,32 +64,51 @@ enum WebExtensionPackage {
         }
     }
 
-    static func stage(_ source: URL, at destination: URL) throws {
+    @discardableResult
+    static func stage(_ source: URL, at destination: URL, updating installed: URL? = nil) throws -> Data? {
         let scoped = source.startAccessingSecurityScopedResource()
         defer { if scoped { source.stopAccessingSecurityScopedResource() } }
-        func copy(_ input: URL) throws {
+        let expectedSigner = try installed.flatMap { try signingIdentity(at: $0) }
+        func copy(_ input: URL) throws -> Data? {
             let files = FileManager.default
             if try preflight(input) {
+                guard expectedSigner == nil else { throw ValidationError.signerChanged }
                 try files.copyItem(at: input, to: destination)
-                try validateFolder(destination)
+                do {
+                    // Copying a folder can carry its source attributes. Only a verified CRX supplies a signer.
+                    if removexattr(destination.path, signerAttribute, XATTR_NOFOLLOW) != 0, errno != ENOATTR {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                    try validateFolder(destination)
+                } catch {
+                    try? files.removeItem(at: destination)
+                    throw error
+                }
             } else {
-                let snapshot = destination.appendingPathExtension("source.zip")
+                let snapshot = destination.appendingPathExtension("source." + input.pathExtension.lowercased())
                 defer { try? files.removeItem(at: snapshot) }
                 try files.copyItem(at: input, to: snapshot)
                 guard try !preflight(snapshot) else { throw ValidationError.invalidArchive }
+                if snapshot.pathExtension == "crx" {
+                    let data = try Data(contentsOf: snapshot, options: .mappedIfSafe)
+                    return try stageSigned(data, at: destination, storeItem: expectedSigner?.storeItem,
+                                           expected: expectedSigner, updating: installed != nil)
+                }
+                guard expectedSigner == nil else { throw ValidationError.signerChanged }
                 try extract(snapshot, to: destination)
             }
+            return nil
         }
         guard scoped else { return try copy(source) }
         let coordinator = NSFileCoordinator()
         var coordinationError: NSError?
-        var result: Result<Void, Error>?
+        var result: Result<Data?, Error>?
         coordinator.coordinate(readingItemAt: source, options: .withoutChanges, error: &coordinationError) { coordinated in
             result = Result { try copy(coordinated) }
         }
         if let coordinationError { throw coordinationError }
         guard let result else { throw CocoaError(.fileReadUnknown) }
-        try result.get()
+        return try result.get()
     }
 
     /// Validates the input shape and returns true for unpacked packages.
@@ -94,10 +122,15 @@ enum WebExtensionPackage {
             try validateFolder(url)
             return true
         } else {
-            guard url.pathExtension.lowercased() == "zip" else { throw ValidationError.unsupportedFile }
+            let ext = url.pathExtension.lowercased()
+            guard ext == "zip" || ext == "crx" else { throw ValidationError.unsupportedFile }
             guard try regularBytes(root) <= packageBytes else { throw ValidationError.tooLarge }
             let file = try FileHandle(forReadingFrom: url)
             defer { try? file.close() }
+            if ext == "crx" {
+                guard try file.read(upToCount: 8) == WebExtensionCRX.magic else { throw ValidationError.invalidCRX }
+                return false
+            }
             guard try file.read(upToCount: 4) == Data([0x50, 0x4B, 0x03, 0x04]) else {
                 throw ValidationError.invalidArchive
             }
@@ -105,11 +138,72 @@ enum WebExtensionPackage {
         }
     }
 
+    private static let signerAttribute = "com.nowaddlearound.poubrowser.crx-signer"
+    private struct SigningIdentity {
+        let digest: Data
+        let storeItem: ChromeWebStore.Item?
+    }
+
+    static func storeItem(at package: URL) throws -> ChromeWebStore.Item? {
+        try signingIdentity(at: package)?.storeItem
+    }
+
+    static func stageStore(_ data: Data, item: ChromeWebStore.Item, at destination: URL,
+                           updating installed: URL? = nil) throws -> Data {
+        let expected = try installed.flatMap { try signingIdentity(at: $0) }
+        return try stageSigned(data, at: destination, storeItem: item, expected: expected, updating: installed != nil)
+    }
+
+    private static func stageSigned(_ data: Data, at destination: URL, storeItem: ChromeWebStore.Item?,
+                                    expected: SigningIdentity?, updating: Bool) throws -> Data {
+        guard data.count <= packageBytes else { throw ValidationError.tooLarge }
+        let verified = try WebExtensionCRX.verify(data, storeItem: storeItem)
+        guard !updating || (expected?.digest == verified.signer && expected?.storeItem == storeItem) else {
+            throw ValidationError.signerChanged
+        }
+        try extract(verified.archive, to: destination)
+        do {
+            var identity = verified.signer
+            // Legacy CRX installs store the digest alone. Store packages add a provenance byte.
+            if storeItem != nil { identity.append(1) }
+            let result = identity.withUnsafeBytes {
+                setxattr(destination.path, signerAttribute, $0.baseAddress, $0.count, 0, XATTR_CREATE | XATTR_NOFOLLOW)
+            }
+            guard result == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            return verified.signer
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
+    }
+
+    private static func signingIdentity(at package: URL) throws -> SigningIdentity? {
+        var stored = Data(count: 33)
+        let size = stored.withUnsafeMutableBytes {
+            getxattr(package.path, signerAttribute, $0.baseAddress, $0.count, 0, XATTR_NOFOLLOW)
+        }
+        if size == -1, errno == ENOATTR { return nil }
+        let digest = Data(stored.prefix(32))
+        if size == 32 { return SigningIdentity(digest: digest, storeItem: nil) }
+        guard size == 33, stored.last == 1, let item = ChromeWebStore.Item(signedID: Data(digest.prefix(16))) else {
+            throw ValidationError.signerChanged
+        }
+        return SigningIdentity(digest: digest, storeItem: item)
+    }
+
     private static func extract(_ url: URL, to destination: URL) throws {
-        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        try extract(Data(contentsOf: url, options: .mappedIfSafe), to: destination)
+    }
+
+    private static func extract(_ data: Data, to destination: URL) throws {
         guard data.count <= packageBytes else { throw ValidationError.tooLarge }
         try WebExtensionZIP(data).extract(to: destination)
-        try validateFolder(destination)
+        do {
+            try validateFolder(destination)
+        } catch {
+            try? FileManager.default.removeItem(at: destination)
+            throw error
+        }
     }
 
     private static func validateFolder(_ url: URL) throws {

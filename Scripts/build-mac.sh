@@ -4,7 +4,7 @@ set -eu
 repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
 build="$repo/ios/build-mac"
 current="$build/Current"
-bundle_id=com.nowaddlearound.ruhe.native-test
+bundle_id=com.nowaddlearound.poubrowser.native-test
 
 if [ "$#" -gt 1 ]; then
     printf 'Usage: %s [path/to/PouBrowser.app]\n' "$0" >&2

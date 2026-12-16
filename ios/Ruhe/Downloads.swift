@@ -94,18 +94,18 @@ extension Browser {
         }
     }
 
-    func savePageArchive(_ data: Data, title: String) throws {
+    #if os(iOS)
+    func savePageArchive(_ data: Data, fileName: String) throws {
         let staging = try DownloadTransfer.stagingFolder()
-        let name = DownloadReceipt.fileName(title.isEmpty ? "Page.webarchive" : title + ".webarchive")
-        let file = staging.appending(path: name, directoryHint: .notDirectory)
+        let file = staging.appending(path: fileName, directoryHint: .notDirectory)
         defer { DownloadTransfer.clean(file) }
         try data.write(to: file, options: .atomic)
-        let saved = try DownloadTransfer.save(file, in: Self.downloadFolder(profileID: session.profile.id))
+        let list = isPrivate ? session.privateDownloads : session.profile.downloads
+        let saved = try list.withCurrentFolder { try DownloadTransfer.save(file, in: $0) }
         show(L("Seite gespeichert", "Page saved"), symbol: "checkmark.circle.fill")
-        #if os(iOS)
         session.sharedFile = SharedFile(url: saved, isPrivate: isPrivate)
-        #endif
     }
+    #endif
 
     /// The Mac's Downloads folder or the profile's directory in the iPhone app's Files location.
     static func downloadFolder(profileID: UUID? = nil) -> URL {
